@@ -1,15 +1,96 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 
-// ---- Real Taurus geometry (derived from sc-cargo.space grid viewer) ----
-// Main hold: 14 long x 4 wide x 3 high = 168 SCU
-// Shielded hold: 6 SCU (modeled 3 long x 2 wide x 1 high)
-const MAIN = { cols: 4, rows: 14, layers: 3 };
-const MAIN_PER_LAYER = MAIN.cols * MAIN.rows; // 56
-const MAIN_TOTAL = MAIN_PER_LAYER * MAIN.layers; // 168
-const SHIELD = { cols: 2, rows: 3 };
-const SHIELD_TOTAL = SHIELD.cols * SHIELD.rows; // 6
-const CAPACITY = MAIN_TOTAL + SHIELD_TOTAL; // 174
-const SHIELD_BASE = MAIN_TOTAL; // shielded cells: 168..173
+// ---- Ship registry ----
+// Each ship is one stackable "main" hold plus an optional flat "shielded" hold.
+// Dimensions are in cells; 1 cell = 1 SCU. main = { cols(width), rows(length), layers(height) }.
+//   Taurus  — main 14 long × 4 wide × 3 high (168) + shielded 3×2 (6) = 174 SCU
+//   Argo RAFT — main 12 long × 8 wide × 2 high (192), no shielded hold
+// (Taurus geometry derived from the sc-cargo.space grid viewer.)
+const SHIPS = {
+  taurus: {
+    id: "taurus",
+    name: "RSI Constellation Taurus",
+    accent: "RSI",
+    title: "Constellation Taurus",
+    main: { cols: 4, rows: 14, layers: 3 },
+    shield: { cols: 2, rows: 3 },
+  },
+  raft: {
+    id: "raft",
+    name: "Argo RAFT",
+    accent: "ARGO",
+    title: "RAFT",
+    main: { cols: 8, rows: 12, layers: 2 },
+    shield: null,
+  },
+};
+const SHIP_IDS = Object.keys(SHIPS);
+const DEFAULT_SHIP = "taurus";
+
+// Derive every geometry constant + index helper for one ship. Cell indices are a
+// flat integer: main cells 0..(mainTotal-1), shielded cells mainTotal..(capacity-1).
+function makeGeo(ship) {
+  const main = ship.main;
+  const shield = ship.shield;
+  const mainPerLayer = main.cols * main.rows;
+  const mainTotal = mainPerLayer * main.layers;
+  const shieldTotal = shield ? shield.cols * shield.rows : 0;
+  const shieldBase = mainTotal;
+  const capacity = mainTotal + shieldTotal;
+
+  // floor → ... → top
+  const layerLabels = Array.from({ length: main.layers }, (_, i) =>
+    i === 0 ? "FLOOR" : i === main.layers - 1 ? "TOP" : main.layers > 3 ? `MID${i}` : "MID"
+  );
+
+  const mainIdx = (layer, row, col) => layer * mainPerLayer + row * main.cols + col;
+  const shieldIdx = (row, col) => shieldBase + row * shield.cols + col;
+
+  function decodeIdx(idx) {
+    if (shield && idx >= shieldBase) {
+      const i = idx - shieldBase;
+      return { grid: "shield", layer: 0, row: Math.floor(i / shield.cols), col: i % shield.cols };
+    }
+    const layer = Math.floor(idx / mainPerLayer);
+    const i = idx % mainPerLayer;
+    return { grid: "main", layer, row: Math.floor(i / main.cols), col: i % main.cols };
+  }
+
+  // All cell indices a box occupies. Returns null if out of bounds.
+  function boxCellIndices(box) {
+    const [lenRaw, widRaw, h] = BOX_DIMS[box.size];
+    const len = box.rot ? widRaw : lenRaw;
+    const wid = box.rot ? lenRaw : widRaw;
+    const out = [];
+    if (box.grid === "shield") {
+      if (!shield || h > 1) return null;
+      if (box.row + len > shield.rows || box.col + wid > shield.cols) return null;
+      for (let r = 0; r < len; r++)
+        for (let c = 0; c < wid; c++) out.push(shieldIdx(box.row + r, box.col + c));
+      return out;
+    }
+    if (box.layer + h > main.layers) return null;
+    if (box.row + len > main.rows || box.col + wid > main.cols) return null;
+    for (let l = 0; l < h; l++)
+      for (let r = 0; r < len; r++)
+        for (let c = 0; c < wid; c++)
+          out.push(mainIdx(box.layer + l, box.row + r, box.col + c));
+    return out;
+  }
+
+  // A main-hold cell is supported if it's on the floor, or has cargo directly
+  // beneath it (the game requires stacks to rest on cargo below). Shield is flat.
+  function cellSupported(idx, occMap) {
+    const d = decodeIdx(idx);
+    if (d.grid === "shield" || d.layer === 0) return true;
+    return !!occMap[mainIdx(d.layer - 1, d.row, d.col)];
+  }
+
+  return {
+    ship, main, shield, mainPerLayer, mainTotal, shieldTotal, shieldBase, capacity,
+    layerLabels, mainIdx, shieldIdx, decodeIdx, boxCellIndices, cellSupported,
+  };
+}
 
 // Standard container dims in cells: [length(rows), width(cols), height(layers)]
 const BOX_DIMS = {
@@ -28,8 +109,9 @@ const MISSION_COLORS = [
   "#EF6A5A", "#9D8CFF", "#E8D44D", "#4ED8C3",
 ];
 
-const STORAGE_KEY = "taurus-manifest-v4";
-const STORAGE_KEY_V3 = "taurus-manifest-v3"; // migrated on first load
+const STORAGE_KEY = "taurus-manifest-v5"; // { activeShip, ships: { [id]: {missions, cells, boxes} } }
+const STORAGE_KEY_V4 = "taurus-manifest-v4"; // legacy single-ship (Taurus); migrated on first load
+const STORAGE_KEY_V3 = "taurus-manifest-v3"; // older single-ship; migrated on first load
 
 // Common hauling drop-off locations. Free text is always allowed for anything missing.
 const LOCATIONS = [
@@ -80,8 +162,6 @@ const C = {
   red: "#EF6A5A",
 };
 
-const LAYER_LABELS = ["FLOOR", "MID", "TOP"];
-
 // Desktop grid zoom: grid renders at GRID_BASE_WIDTH * zoom px wide.
 // Base width chosen so 100% zoom matches the old 75% view.
 const GRID_BASE_WIDTH = 225;
@@ -91,53 +171,6 @@ const ZOOM_STEP = 0.25;
 
 function uid() {
   return Math.random().toString(36).slice(2, 9);
-}
-
-// ---- index helpers ----
-function mainIdx(layer, row, col) {
-  return layer * MAIN_PER_LAYER + row * MAIN.cols + col;
-}
-function shieldIdx(row, col) {
-  return SHIELD_BASE + row * SHIELD.cols + col;
-}
-function decodeIdx(idx) {
-  if (idx >= SHIELD_BASE) {
-    const i = idx - SHIELD_BASE;
-    return { grid: "shield", layer: 0, row: Math.floor(i / SHIELD.cols), col: i % SHIELD.cols };
-  }
-  const layer = Math.floor(idx / MAIN_PER_LAYER);
-  const i = idx % MAIN_PER_LAYER;
-  return { grid: "main", layer, row: Math.floor(i / MAIN.cols), col: i % MAIN.cols };
-}
-
-// All cell indices a box occupies. Returns null if out of bounds.
-function boxCellIndices(box) {
-  const [lenRaw, widRaw, h] = BOX_DIMS[box.size];
-  const len = box.rot ? widRaw : lenRaw;
-  const wid = box.rot ? lenRaw : widRaw;
-  const out = [];
-  if (box.grid === "shield") {
-    if (h > 1) return null;
-    if (box.row + len > SHIELD.rows || box.col + wid > SHIELD.cols) return null;
-    for (let r = 0; r < len; r++)
-      for (let c = 0; c < wid; c++) out.push(shieldIdx(box.row + r, box.col + c));
-    return out;
-  }
-  if (box.layer + h > MAIN.layers) return null;
-  if (box.row + len > MAIN.rows || box.col + wid > MAIN.cols) return null;
-  for (let l = 0; l < h; l++)
-    for (let r = 0; r < len; r++)
-      for (let c = 0; c < wid; c++)
-        out.push(mainIdx(box.layer + l, box.row + r, box.col + c));
-  return out;
-}
-
-// A main-hold cell is supported if it's on the floor, or has cargo directly
-// beneath it (the game requires stacks to rest on cargo below). Shield is flat.
-function cellSupported(idx, occMap) {
-  const d = decodeIdx(idx);
-  if (d.grid === "shield" || d.layer === 0) return true;
-  return !!occMap[mainIdx(d.layer - 1, d.row, d.col)];
 }
 
 // ---- contract helpers ----
@@ -242,6 +275,18 @@ function normalizeMission(m) {
   };
 }
 
+// Normalize one saved ship blob ({missions, cells, boxes}) into in-memory shape.
+function hydrate(data) {
+  const missions = (data.missions || []).map(normalizeMission);
+  // cell values: legacy string missionId -> { m, d: null, p: null }
+  const cells = {};
+  for (const [k, v] of Object.entries(data.cells || {})) {
+    cells[k] = typeof v === "string" ? { m: v, d: null, p: null } : { p: null, ...v };
+  }
+  const boxes = (data.boxes || []).map((b) => ({ destId: null, pickupId: null, ...b }));
+  return { missions, cells, boxes };
+}
+
 // A single editable pickup: location, commodity, and SCU. Used by both the
 // add-contract form and the inline editor.
 function PickupRow({ p, i, onChange, onRemove, removeDisabled }) {
@@ -296,9 +341,13 @@ function PickupRow({ p, i, onChange, onRemove, removeDisabled }) {
 }
 
 export default function TaurusManifest() {
+  const [shipId, setShipId] = useState(DEFAULT_SHIP);
   const [missions, setMissions] = useState([]);
   const [cells, setCells] = useState({}); // freehand: { cellIndex: missionId }
   const [boxes, setBoxes] = useState([]); // stamped: {id, missionId, size, rot, grid, layer, row, col}
+  // saved manifests for the ships that aren't the active one (active lives in the
+  // missions/cells/boxes state above so existing setters stay untouched).
+  const shipStore = useRef({});
   const [selectedId, setSelectedId] = useState(null);
   const [destId, setDestId] = useState(null); // active destination (stop) for new placements
   const [pickupId, setPickupId] = useState(null); // active pickup (commodity) for new placements
@@ -322,6 +371,19 @@ export default function TaurusManifest() {
     () => window.matchMedia("(min-width: 900px)").matches
   );
 
+  // ---- active-ship geometry ----
+  // Destructured to the same names the rest of the component already uses, so
+  // geometry becomes ship-driven without touching every call site.
+  const geo = useMemo(() => makeGeo(SHIPS[shipId] || SHIPS[DEFAULT_SHIP]), [shipId]);
+  const {
+    main: MAIN, shield: SHIELD, mainPerLayer: MAIN_PER_LAYER, shieldBase: SHIELD_BASE,
+    shieldTotal: SHIELD_TOTAL, capacity: CAPACITY, layerLabels: LAYER_LABELS,
+    mainIdx, shieldIdx, decodeIdx, boxCellIndices, cellSupported,
+  } = geo;
+  const deckLayers = MAIN.layers;
+  const hasShield = !!SHIELD;
+  const shieldTabIdx = hasShield ? deckLayers : -1; // layer value that selects the shielded hold
+
   useEffect(() => {
     const mq = window.matchMedia("(min-width: 900px)");
     const onChange = (e) => setIsDesktop(e.matches);
@@ -341,28 +403,41 @@ export default function TaurusManifest() {
     armTimer.current = setTimeout(() => setArmed(null), 3000);
   }
 
+  // load the active ship's manifest into the working state
+  function applyShipData(id, d) {
+    setShipId(id);
+    setMissions(d.missions);
+    setCells(d.cells);
+    setBoxes(d.boxes);
+  }
+
   // ---- load / save ----
   useEffect(() => {
+    const empty = () => ({ missions: [], cells: {}, boxes: [] });
     (async () => {
       try {
-        let result = await window.storage.get(STORAGE_KEY);
-        let legacy = false;
-        if (!result || !result.value) {
-          result = await window.storage.get(STORAGE_KEY_V3);
-          legacy = !!(result && result.value);
-        }
+        const result = await window.storage.get(STORAGE_KEY); // v5: per-ship
         if (result && result.value) {
           const data = JSON.parse(result.value);
-          setMissions((data.missions || []).map(normalizeMission));
-          // cell values: legacy string missionId -> { m, d: null }
-          const rawCells = data.cells || {};
-          const nextCells = {};
-          for (const [k, v] of Object.entries(rawCells)) {
-            nextCells[k] = typeof v === "string" ? { m: v, d: null, p: null } : { p: null, ...v };
-          }
-          setCells(nextCells);
-          setBoxes((data.boxes || []).map((b) => ({ destId: null, pickupId: null, ...b })));
-          if (legacy) flash("Imported your previous manifest.");
+          const saved = data.ships || {};
+          const store = {};
+          for (const id of SHIP_IDS) store[id] = saved[id] ? hydrate(saved[id]) : empty();
+          shipStore.current = store;
+          const active = SHIPS[data.activeShip] ? data.activeShip : DEFAULT_SHIP;
+          applyShipData(active, store[active]);
+          setLoaded(true);
+          return;
+        }
+        // migrate a legacy single-ship manifest (v4, then v3) into the Taurus slot
+        let legacy = await window.storage.get(STORAGE_KEY_V4);
+        if (!legacy || !legacy.value) legacy = await window.storage.get(STORAGE_KEY_V3);
+        if (legacy && legacy.value) {
+          const taurus = hydrate(JSON.parse(legacy.value));
+          const store = {};
+          for (const id of SHIP_IDS) store[id] = id === "taurus" ? taurus : empty();
+          shipStore.current = store;
+          applyShipData("taurus", taurus);
+          flash("Imported your previous manifest.");
         }
       } catch (e) {
         // no saved manifest yet
@@ -376,13 +451,35 @@ export default function TaurusManifest() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
       try {
-        await window.storage.set(STORAGE_KEY, JSON.stringify({ missions, cells, boxes }));
+        const ships = { ...shipStore.current, [shipId]: { missions, cells, boxes } };
+        await window.storage.set(STORAGE_KEY, JSON.stringify({ activeShip: shipId, ships }));
       } catch (e) {
         console.error("Save failed", e);
       }
     }, 500);
     return () => clearTimeout(saveTimer.current);
-  }, [missions, cells, boxes, loaded]);
+  }, [missions, cells, boxes, shipId, loaded]);
+
+  // switch the active ship: stash the current manifest, load the target's.
+  function switchShip(nextId) {
+    if (nextId === shipId || !SHIPS[nextId]) return;
+    shipStore.current = { ...shipStore.current, [shipId]: { missions, cells, boxes } };
+    const next = shipStore.current[nextId] || { missions: [], cells: {}, boxes: [] };
+    setMissions(next.missions);
+    setCells(next.cells);
+    setBoxes(next.boxes);
+    setShipId(nextId);
+    // reset placement-related UI so nothing points at the old ship's data
+    setSelectedId(null);
+    setDestId(null);
+    setPickupId(null);
+    setEditingId(null);
+    setLayer(0);
+    setMode("paint");
+    setHoverIdx(null);
+    setArmed(null);
+    setShowForm(false);
+  }
 
   function flash(msg) {
     setPlaceMsg(msg);
@@ -419,7 +516,7 @@ export default function TaurusManifest() {
       }
     }
     return map;
-  }, [cells, boxes]);
+  }, [cells, boxes, geo]);
 
   const totalAllocated = Object.keys(occ).length;
   const missionById = Object.fromEntries(missions.map((m) => [m.id, m]));
@@ -804,11 +901,11 @@ export default function TaurusManifest() {
 
   const activeMissions = missions.filter((m) => !m.delivered);
   const deliveredMissions = missions.filter((m) => m.delivered);
-  const isShielded = layer === 3;
+  const isShielded = hasShield && layer === shieldTabIdx;
 
   const layerScu = (ln) => {
     let count = 0;
-    if (ln === 3) {
+    if (ln === shieldTabIdx) {
       for (let i = SHIELD_BASE; i < CAPACITY; i++) if (occ[i]) count++;
     } else {
       for (let i = ln * MAIN_PER_LAYER; i < (ln + 1) * MAIN_PER_LAYER; i++) if (occ[i]) count++;
@@ -882,7 +979,7 @@ export default function TaurusManifest() {
       }
     }
     return { map, valid };
-  }, [mode, selectedId, hoverIdx, boxSize, boxRot, layer, isShielded, occ]);
+  }, [mode, selectedId, hoverIdx, boxSize, boxRot, layer, isShielded, occ, geo]);
 
   // ---- render one grid ----
   function renderGrid(cols, rows, baseOf, belowBaseOf) {
@@ -933,7 +1030,7 @@ export default function TaurusManifest() {
           if (isMainGrid) {
             const row = Math.floor(i / cols);
             const col = i % cols;
-            stack = [0, 1, 2].map((l) => {
+            stack = Array.from({ length: deckLayers }, (_, l) => {
               const so = occ[mainIdx(l, row, col)];
               return so && missionById[so.missionId] ? missionById[so.missionId].color : null;
             });
@@ -1039,9 +1136,45 @@ export default function TaurusManifest() {
     );
   }
 
-  // ---- header (title + subtitle + ship load bar) ----
+  // ---- header (ship picker + title + subtitle + ship load bar) ----
+  const ship = geo.ship;
+  const tagline = hasShield
+    ? `Cargo Manifest · Main ${MAIN.rows}×${MAIN.cols}×${MAIN.layers} · Shielded ${SHIELD_TOTAL} SCU`
+    : `Cargo Manifest · Hold ${MAIN.cols}×${MAIN.rows}×${MAIN.layers} · ${CAPACITY} SCU`;
   const headerInner = (
     <>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          marginBottom: 10,
+        }}
+      >
+        <span
+          style={{
+            fontFamily: "'Saira Condensed', sans-serif",
+            fontWeight: 700,
+            fontSize: 11,
+            letterSpacing: "0.16em",
+            textTransform: "uppercase",
+            color: C.steel,
+          }}
+        >
+          Ship
+        </span>
+        <select
+          value={shipId}
+          onChange={(e) => switchShip(e.target.value)}
+          style={shipSelectStyle}
+        >
+          {SHIP_IDS.map((id) => (
+            <option key={id} value={id}>
+              {SHIPS[id].name}
+            </option>
+          ))}
+        </select>
+      </div>
       <div
         style={{
           fontFamily: "'Saira Condensed', sans-serif",
@@ -1052,7 +1185,7 @@ export default function TaurusManifest() {
           textTransform: "uppercase",
         }}
       >
-        <span style={{ color: C.amber }}>RSI</span> Constellation Taurus
+        <span style={{ color: C.amber }}>{ship.accent}</span> {ship.title}
       </div>
       <div
         style={{
@@ -1063,7 +1196,7 @@ export default function TaurusManifest() {
           marginTop: 4,
         }}
       >
-        Cargo Manifest · Main 14×4×3 · Shielded 6 SCU
+        {tagline}
       </div>
 
       <div style={{ marginTop: 12 }}>
@@ -1205,20 +1338,25 @@ export default function TaurusManifest() {
   );
 
   // ---- floor / shielded selectors ----
+  // deck layers (floor → top) followed by the shielded hold tab, if the ship has one
+  const layerTabIds = [...Array(deckLayers).keys()];
+  if (hasShield) layerTabIds.push(shieldTabIdx);
   const renderLayerTabs = (vertical) => (
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: vertical ? "1fr" : "1fr 1fr 1fr 1.4fr",
+        gridTemplateColumns: vertical
+          ? "1fr"
+          : [...Array(deckLayers).fill("1fr"), ...(hasShield ? ["1.4fr"] : [])].join(" "),
         gap: 4,
         marginBottom: vertical ? 0 : 10,
       }}
     >
-      {[0, 1, 2, 3].map((ln) => {
+      {layerTabIds.map((ln) => {
         const active = layer === ln;
-        const label = ln === 3 ? "SHIELDED" : LAYER_LABELS[ln];
+        const label = ln === shieldTabIdx ? "SHIELDED" : LAYER_LABELS[ln];
         const used = layerScu(ln);
-        const cap = ln === 3 ? SHIELD_TOTAL : MAIN_PER_LAYER;
+        const cap = ln === shieldTabIdx ? SHIELD_TOTAL : MAIN_PER_LAYER;
         return (
           <button
             key={ln}
@@ -1492,7 +1630,7 @@ export default function TaurusManifest() {
           )}
         </>
       ) : (
-        <>Select a contract to place its cargo. 1 cell = 1 SCU · 174 total.</>
+        <>Select a contract to place its cargo. 1 cell = 1 SCU · {CAPACITY} total.</>
       )}
       {!isShielded && !placeMsg && (
         <div style={{ marginTop: 4, fontSize: 11 }}>
@@ -2277,6 +2415,23 @@ const inputStyle = {
   padding: "9px 10px",
   borderRadius: 2,
   width: "100%",
+};
+
+// ship picker dropdown in the header
+const shipSelectStyle = {
+  background: "#0C1117",
+  border: `1px solid ${C.amber}`,
+  color: C.bright,
+  fontFamily: "'Saira Condensed', sans-serif",
+  fontWeight: 700,
+  fontSize: 13,
+  letterSpacing: "0.06em",
+  textTransform: "uppercase",
+  padding: "6px 10px",
+  borderRadius: 2,
+  cursor: "pointer",
+  flex: "1 1 auto",
+  maxWidth: 320,
 };
 
 function smallBtn(color) {
