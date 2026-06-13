@@ -1,5 +1,6 @@
 @echo off
 title SC Cargo Manifest - Dev Server
 cd /d "%~dp0"
-call npm run dev -- --open
+start "" msedge "http://localhost:5173"
+call npm run dev
 pause
