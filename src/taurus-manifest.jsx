@@ -245,15 +245,33 @@ function normalizeContract(c) {
   };
 }
 
-// Normalize one saved ship blob ({contracts, cells, boxes, route}) into in-memory shape.
-function hydrate(data) {
+// Normalize one saved ship blob into in-memory shape. Detailed fields
+// ({contracts, cells, boxes, route}) plus the free-form mode + manifest.
+// maxLayers clamps free-form cell heights to the ship's main hold height.
+function hydrate(data, maxLayers) {
   const contracts = (data.contracts || []).map(normalizeContract);
   const cells = {};
   for (const [k, v] of Object.entries(data.cells || {}))
     cells[k] = typeof v === "string" ? { dest: v } : { dest: v.dest };
   const boxes = (data.boxes || []).map((b) => ({ ...b }));
   const route = Array.isArray(data.route) ? data.route.slice() : [];
-  return { contracts, cells, boxes, route };
+  const mode = data.mode === "free" ? "free" : "detailed";
+  const cap = maxLayers || 99;
+  const free = data.free || {};
+  const ffStops = (free.stops || [])
+    .map((s) =>
+      typeof s === "string"
+        ? { key: destKey(s), name: canonicalName(s) }
+        : { key: s.key || destKey(s.name), name: s.name || canonicalName(s.key) }
+    )
+    .filter((s) => s.key);
+  const ffCells = {};
+  for (const [k, v] of Object.entries(free.cells || {})) {
+    if (!v || !v.dest) continue;
+    const h = Math.max(1, Math.min(cap, parseInt(v.height, 10) || 1));
+    ffCells[k] = { dest: v.dest, height: h };
+  }
+  return { contracts, cells, boxes, route, mode, free: { stops: ffStops, cells: ffCells } };
 }
 
 // A single editable delivery: commodity + SCU, pickup → drop-off. Used by the
@@ -324,6 +342,14 @@ export default function TaurusManifest() {
   const [cells, setCells] = useState({}); // freehand: { cellIndex: { dest } }
   const [boxes, setBoxes] = useState([]); // stamped: {id, dest, size, rot, grid, layer, row, col}
   const [route, setRoute] = useState([]); // ordered destKeys (the unload sequence)
+  // ---- free-form mode (separate, lighter manifest, per ship) ----
+  const [manifestMode, setManifestMode] = useState("detailed"); // "detailed" | "free"
+  const [ffStops, setFfStops] = useState([]); // ordered [{ key, name }] — index = color/number
+  const [ffCells, setFfCells] = useState({}); // { flatIdx(row*cols+col): { dest, height } }
+  const [ffSelected, setFfSelected] = useState(null); // active stop (key) for the brush
+  const [ffHeight, setFfHeight] = useState(1); // brush stack height
+  const [ffMode, setFfMode] = useState("paint"); // "paint" | "erase"
+  const [ffStopInput, setFfStopInput] = useState(""); // add-stop field text
   // saved manifests for the ships that aren't the active one.
   const shipStore = useRef({});
   const [selectedDest, setSelectedDest] = useState(null); // active stop (destKey) for placements
@@ -379,11 +405,17 @@ export default function TaurusManifest() {
     setCells(d.cells);
     setBoxes(d.boxes);
     setRoute(d.route);
+    setManifestMode(d.mode || "detailed");
+    setFfStops(d.free?.stops || []);
+    setFfCells(d.free?.cells || {});
   }
 
   // ---- load / save ----
   useEffect(() => {
-    const empty = () => ({ contracts: [], cells: {}, boxes: [], route: [] });
+    const empty = () => ({
+      contracts: [], cells: {}, boxes: [], route: [],
+      mode: "detailed", free: { stops: [], cells: {} },
+    });
     (async () => {
       try {
         const result = await window.storage.get(STORAGE_KEY);
@@ -391,7 +423,8 @@ export default function TaurusManifest() {
           const data = JSON.parse(result.value);
           const saved = data.ships || {};
           const store = {};
-          for (const id of SHIP_IDS) store[id] = saved[id] ? hydrate(saved[id]) : empty();
+          for (const id of SHIP_IDS)
+            store[id] = saved[id] ? hydrate(saved[id], SHIPS[id].main.layers) : empty();
           shipStore.current = store;
           const active = SHIPS[data.activeShip] ? data.activeShip : DEFAULT_SHIP;
           applyShipData(active, store[active]);
@@ -408,24 +441,43 @@ export default function TaurusManifest() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
       try {
-        const ships = { ...shipStore.current, [shipId]: { contracts, cells, boxes, route } };
+        const blob = {
+          contracts, cells, boxes, route,
+          mode: manifestMode,
+          free: { stops: ffStops, cells: ffCells },
+        };
+        const ships = { ...shipStore.current, [shipId]: blob };
         await window.storage.set(STORAGE_KEY, JSON.stringify({ activeShip: shipId, ships }));
       } catch (e) {
         console.error("Save failed", e);
       }
     }, 500);
     return () => clearTimeout(saveTimer.current);
-  }, [contracts, cells, boxes, route, shipId, loaded]);
+  }, [contracts, cells, boxes, route, manifestMode, ffStops, ffCells, shipId, loaded]);
 
   // switch the active ship: stash the current manifest, load the target's.
   function switchShip(nextId) {
     if (nextId === shipId || !SHIPS[nextId]) return;
-    shipStore.current = { ...shipStore.current, [shipId]: { contracts, cells, boxes, route } };
-    const next = shipStore.current[nextId] || { contracts: [], cells: {}, boxes: [], route: [] };
+    shipStore.current = {
+      ...shipStore.current,
+      [shipId]: {
+        contracts, cells, boxes, route,
+        mode: manifestMode,
+        free: { stops: ffStops, cells: ffCells },
+      },
+    };
+    const next =
+      shipStore.current[nextId] || {
+        contracts: [], cells: {}, boxes: [], route: [],
+        mode: "detailed", free: { stops: [], cells: {} },
+      };
     setContracts(next.contracts);
     setCells(next.cells);
     setBoxes(next.boxes);
     setRoute(next.route);
+    setManifestMode(next.mode || "detailed");
+    setFfStops(next.free?.stops || []);
+    setFfCells(next.free?.cells || {});
     setShipId(nextId);
     setSelectedDest(null);
     setEditingId(null);
@@ -434,6 +486,19 @@ export default function TaurusManifest() {
     setHoverIdx(null);
     setArmed(null);
     setShowForm(false);
+    setFfSelected(null);
+    setFfMode("paint");
+    setFfHeight(1);
+  }
+
+  // toggle the active manifest mode; clear transient selections in both modes.
+  function switchManifestMode(next) {
+    if (next === manifestMode) return;
+    setManifestMode(next);
+    setArmed(null);
+    setSelectedDest(null);
+    setHoverIdx(null);
+    setFfSelected(null);
   }
 
   function flash(msg) {
@@ -540,6 +605,151 @@ export default function TaurusManifest() {
 
   const selDest = selectedDest ? destByKey[selectedDest] : null;
   const totalCargo = destinations.reduce((s, d) => s + d.totalScu, 0);
+
+  // ---- free-form derived data ----
+  // Free-form uses the main hold only; one flat top-down cell = a stack `height` tall.
+  const FF_CAP = geo.mainTotal; // SCU capacity (cols × rows × layers)
+  const FF_MAX_H = MAIN.layers; // tallest stack the hold allows
+
+  // SCU placed (sum of heights) per stop key.
+  const ffPlacedByDest = useMemo(() => {
+    const m = {};
+    for (const v of Object.values(ffCells)) m[v.dest] = (m[v.dest] || 0) + (v.height || 1);
+    return m;
+  }, [ffCells]);
+  const ffTotalPlaced = useMemo(
+    () => Object.values(ffPlacedByDest).reduce((s, n) => s + n, 0),
+    [ffPlacedByDest]
+  );
+
+  // ordered, colored free-form stop list (index = color/number, like `destinations`).
+  const ffDestinations = useMemo(
+    () =>
+      ffStops.map((s, i) => ({
+        ...s,
+        ord: i + 1,
+        color: DEST_COLORS[i % DEST_COLORS.length],
+        placed: ffPlacedByDest[s.key] || 0,
+      })),
+    [ffStops, ffPlacedByDest]
+  );
+  const ffDestByKey = useMemo(
+    () => Object.fromEntries(ffDestinations.map((d) => [d.key, d])),
+    [ffDestinations]
+  );
+  const ffSel = ffSelected ? ffDestByKey[ffSelected] : null;
+
+  // drop a free-form brush selection that no longer points at a live stop
+  useEffect(() => {
+    if (ffSelected && !ffDestByKey[ffSelected]) setFfSelected(null);
+  }, [ffSelected, ffDestByKey]);
+  // keep the brush height within the active ship's hold
+  useEffect(() => {
+    setFfHeight((h) => Math.min(h, FF_MAX_H));
+  }, [FF_MAX_H]);
+
+  // ---- free-form actions ----
+  function addFreeStop(name) {
+    const n = (name || "").trim();
+    if (!n) return;
+    const key = destKey(n);
+    if (ffStops.some((s) => s.key === key)) {
+      setFfSelected(key);
+      return;
+    }
+    setFfStops((prev) => [...prev, { key, name: canonicalName(n) }]);
+    setFfSelected(key);
+  }
+  function removeFreeStop(key) {
+    setFfStops((prev) => prev.filter((s) => s.key !== key));
+    setFfCells((prev) => {
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) if (v.dest !== key) next[k] = v;
+      return next;
+    });
+    if (ffSelected === key) setFfSelected(null);
+  }
+  function moveFreeStop(key, dir) {
+    setFfStops((prev) => {
+      const i = prev.findIndex((s) => s.key === key);
+      if (i < 0) return prev;
+      const j = i + dir;
+      if (j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      [next[i], next[j]] = [next[j], next[i]];
+      return next;
+    });
+  }
+  function clearFreeStopCells(key) {
+    setFfCells((prev) => {
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) if (v.dest !== key) next[k] = v;
+      return next;
+    });
+  }
+  function selectFreeStop(key) {
+    setFfSelected((cur) => (cur === key ? null : key));
+  }
+  function resetFree() {
+    if (armed !== "ff-reset") {
+      arm("ff-reset");
+      return;
+    }
+    setArmed(null);
+    setFfStops([]);
+    setFfCells({});
+    setFfSelected(null);
+  }
+
+  // paint / erase one flat top-down cell. Drag-over-own-cell erases, like `paintCell`.
+  function paintFree(idx) {
+    if (!ffSelected) return;
+    const o = ffCells[idx];
+    if (dragRef.current.erase) {
+      if (o && o.dest === ffSelected)
+        setFfCells((prev) => {
+          const next = { ...prev };
+          delete next[idx];
+          return next;
+        });
+    } else {
+      setFfCells((prev) => ({ ...prev, [idx]: { dest: ffSelected, height: ffHeight } }));
+    }
+  }
+  function eraseFreeAt(idx) {
+    if (!ffCells[idx]) return;
+    setFfCells((prev) => {
+      const next = { ...prev };
+      delete next[idx];
+      return next;
+    });
+  }
+  function ffCellFromPoint(x, y) {
+    const el = document.elementFromPoint(x, y);
+    if (el && el.dataset && el.dataset.ffIdx !== undefined) return parseInt(el.dataset.ffIdx, 10);
+    return null;
+  }
+  function onFreePointerDown(e) {
+    if (ffMode !== "erase" && !ffSelected) return;
+    const idx = ffCellFromPoint(e.clientX, e.clientY);
+    if (idx === null) return;
+    if (ffMode === "erase") {
+      dragRef.current.active = true;
+      eraseFreeAt(idx);
+      return;
+    }
+    const o = ffCells[idx];
+    dragRef.current.active = true;
+    dragRef.current.erase = !!(o && o.dest === ffSelected);
+    paintFree(idx);
+  }
+  function onFreePointerMove(e) {
+    if (!dragRef.current.active) return;
+    const idx = ffCellFromPoint(e.clientX, e.clientY);
+    if (idx === null) return;
+    if (ffMode === "erase") eraseFreeAt(idx);
+    else paintFree(idx);
+  }
 
   // ---- contract form ----
   const formScu = form.deliveries.reduce((s, d) => s + (parseInt(d.scu, 10) || 0), 0);
@@ -1075,9 +1285,16 @@ export default function TaurusManifest() {
 
   // ---- header (ship picker + title + subtitle + ship load bar) ----
   const ship = geo.ship;
-  const tagline = hasShield
+  const isFree = manifestMode === "free";
+  const tagline = isFree
+    ? `Free-form · Main hold ${MAIN.cols}×${MAIN.rows}, stacks up to ${FF_MAX_H} high · ${FF_CAP} SCU`
+    : hasShield
     ? `Cargo Manifest · Main ${MAIN.rows}×${MAIN.cols}×${MAIN.layers} · Shielded ${SHIELD_TOTAL} SCU`
     : `Cargo Manifest · Hold ${MAIN.cols}×${MAIN.rows}×${MAIN.layers} · ${CAPACITY} SCU`;
+  // load bar + summary are mode-aware (detailed destinations vs free-form stops)
+  const loadBars = isFree ? ffDestinations : destinations;
+  const loadPlaced = isFree ? ffTotalPlaced : totalAllocated;
+  const loadCap = isFree ? FF_CAP : CAPACITY;
   const headerInner = (
     <>
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
@@ -1100,6 +1317,34 @@ export default function TaurusManifest() {
             </option>
           ))}
         </select>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4, marginBottom: 12 }}>
+        {[
+          ["detailed", "DETAILED"],
+          ["free", "FREE-FORM"],
+        ].map(([val, label]) => {
+          const active = manifestMode === val;
+          return (
+            <button
+              key={val}
+              onClick={() => switchManifestMode(val)}
+              style={{
+                background: active ? C.amber : C.panel,
+                color: active ? "#0C1117" : C.steel,
+                border: `1px solid ${active ? C.amber : C.panelEdge}`,
+                fontFamily: "'Saira Condensed', sans-serif",
+                fontWeight: 700,
+                fontSize: 12,
+                letterSpacing: "0.12em",
+                padding: "7px 0",
+                borderRadius: 2,
+                cursor: "pointer",
+              }}
+            >
+              {label}
+            </button>
+          );
+        })}
       </div>
       <div
         style={{
@@ -1136,8 +1381,8 @@ export default function TaurusManifest() {
           }}
         >
           <span>SHIP LOAD</span>
-          <span style={{ color: totalAllocated > CAPACITY ? C.red : C.bright }}>
-            {totalAllocated} / {CAPACITY} SCU
+          <span style={{ color: loadPlaced > loadCap ? C.red : C.bright }}>
+            {loadPlaced} / {loadCap} SCU
           </span>
         </div>
         <div
@@ -1150,22 +1395,29 @@ export default function TaurusManifest() {
             display: "flex",
           }}
         >
-          {destinations.map((d) => {
+          {loadBars.map((d) => {
             if (!d.placed) return null;
             return (
               <div
                 key={d.key}
-                style={{ width: `${(d.placed / CAPACITY) * 100}%`, background: d.color, transition: "width 0.2s" }}
+                style={{ width: `${(d.placed / loadCap) * 100}%`, background: d.color, transition: "width 0.2s" }}
               />
             );
           })}
         </div>
-        {totalCargo > 0 && (
-          <div style={{ fontSize: 11, color: C.steel, marginTop: 4 }}>
-            {destinations.length} stop{destinations.length === 1 ? "" : "s"} · {totalCargo} SCU
-            booked{totalCargo > CAPACITY ? " — exceeds one load" : ""}
-          </div>
-        )}
+        {isFree
+          ? loadPlaced > 0 && (
+              <div style={{ fontSize: 11, color: C.steel, marginTop: 4 }}>
+                {ffDestinations.length} stop{ffDestinations.length === 1 ? "" : "s"} · {loadPlaced} SCU
+                placed{loadPlaced > loadCap ? " — exceeds one load" : ""}
+              </div>
+            )
+          : totalCargo > 0 && (
+              <div style={{ fontSize: 11, color: C.steel, marginTop: 4 }}>
+                {destinations.length} stop{destinations.length === 1 ? "" : "s"} · {totalCargo} SCU
+                booked{totalCargo > CAPACITY ? " — exceeds one load" : ""}
+              </div>
+            )}
       </div>
     </>
   );
@@ -2032,6 +2284,448 @@ export default function TaurusManifest() {
     </>
   );
 
+  // ================= free-form mode UI =================
+
+  // ---- flat top-down deck grid (one cell = a stack `height` tall) ----
+  function renderFreeGrid() {
+    const cols = MAIN.cols;
+    const rows = MAIN.rows;
+    const count = cols * rows;
+    const aisle = MAIN.aisle > 0 && MAIN.aisle < cols ? MAIN.aisle : 0;
+    return (
+      <div
+        onPointerDown={onFreePointerDown}
+        onPointerMove={onFreePointerMove}
+        style={{
+          touchAction: ffMode === "erase" || ffSelected ? "none" : "auto",
+          display: "grid",
+          gridTemplateColumns: aisle
+            ? `repeat(${aisle}, 1fr) 20px repeat(${cols - aisle}, 1fr)`
+            : `repeat(${cols}, 1fr)`,
+          gap: 3,
+          background: "#080C11",
+          border: `1px solid ${C.panelEdge}`,
+          borderRadius: "14px 14px 2px 2px",
+          padding: 6,
+          cursor: ffSelected || ffMode === "erase" ? "crosshair" : "default",
+          userSelect: "none",
+        }}
+      >
+        {Array.from({ length: count }, (_, i) => {
+          const o = ffCells[i];
+          const dst = o ? ffDestByKey[o.dest] : null;
+          const color = dst ? dst.color : null;
+          const titleText = dst ? `Stop ${dst.ord} · ${dst.name} · ${o.height} high` : undefined;
+          const cell = (
+            <div
+              key={i}
+              data-ff-idx={i}
+              title={titleText}
+              style={{
+                aspectRatio: "1",
+                position: "relative",
+                background: color || C.panel,
+                opacity: color && ffSelected && o.dest !== ffSelected ? 0.4 : 1,
+                border: color ? "1px solid rgba(0,0,0,0.4)" : "1px solid #1B232E",
+                borderRadius: 2,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {o && (
+                <span
+                  style={{
+                    fontFamily: "'IBM Plex Mono', monospace",
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: "rgba(0,0,0,0.8)",
+                    pointerEvents: "none",
+                  }}
+                >
+                  {o.height}
+                </span>
+              )}
+            </div>
+          );
+          if (aisle && i % cols === aisle - 1) {
+            return (
+              <Fragment key={`row-${i}`}>
+                {cell}
+                <div aria-hidden style={{ pointerEvents: "none" }} />
+              </Fragment>
+            );
+          }
+          return cell;
+        })}
+      </div>
+    );
+  }
+
+  const freeDeckBody = (
+    <>
+      <div
+        style={{
+          fontSize: 11,
+          color: C.steel,
+          letterSpacing: "0.16em",
+          textTransform: "uppercase",
+          textAlign: "center",
+          marginBottom: 6,
+        }}
+      >
+        FWD — load last-stop cargo deep
+      </div>
+      {renderFreeGrid()}
+      <div
+        style={{
+          height: 16,
+          marginTop: 4,
+          borderRadius: "0 0 4px 4px",
+          background: `repeating-linear-gradient(45deg, ${C.amber} 0 10px, #14181F 10px 20px)`,
+          border: `1px solid ${C.panelEdge}`,
+        }}
+      />
+      <div
+        style={{
+          fontSize: 11,
+          color: C.amber,
+          letterSpacing: "0.16em",
+          textTransform: "uppercase",
+          textAlign: "center",
+          marginTop: 6,
+        }}
+      >
+        AFT RAMP — first stop unloads here
+      </div>
+    </>
+  );
+
+  // ---- free-form placement controls: paint/erase + brush height ----
+  const renderFreeControls = (vertical) => (
+    <>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: vertical ? "1fr" : "1fr 1fr",
+          gap: 4,
+          marginBottom: vertical ? 0 : 8,
+        }}
+      >
+        {[
+          ["paint", "PAINT"],
+          ["erase", "ERASE"],
+        ].map(([val, label]) => {
+          const active = ffMode === val;
+          const activeColor = val === "erase" ? C.red : C.bright;
+          return (
+            <button
+              key={val}
+              onClick={() => setFfMode(val)}
+              style={{
+                background: active ? activeColor : C.panel,
+                color: active ? "#0C1117" : val === "erase" ? C.red : C.steel,
+                border: `1px solid ${active ? activeColor : C.panelEdge}`,
+                fontFamily: "'Saira Condensed', sans-serif",
+                fontWeight: 700,
+                fontSize: 12,
+                letterSpacing: "0.1em",
+                padding: "8px 0",
+                borderRadius: 2,
+                cursor: "pointer",
+              }}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
+      <div>
+        <div
+          style={{
+            fontSize: 11,
+            color: C.steel,
+            letterSpacing: "0.08em",
+            textTransform: "uppercase",
+            marginBottom: 4,
+            textAlign: vertical ? "center" : "left",
+          }}
+        >
+          Stack Height
+        </div>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: `repeat(${FF_MAX_H}, 1fr)`,
+            gap: 4,
+          }}
+        >
+          {Array.from({ length: FF_MAX_H }, (_, k) => k + 1).map((h) => {
+            const active = ffHeight === h;
+            return (
+              <button
+                key={h}
+                onClick={() => setFfHeight(h)}
+                style={{
+                  background: active ? C.amber : C.panel,
+                  color: active ? "#0C1117" : C.steel,
+                  border: `1px solid ${active ? C.amber : C.panelEdge}`,
+                  fontFamily: "'IBM Plex Mono', monospace",
+                  fontWeight: 600,
+                  fontSize: 13,
+                  padding: "7px 0",
+                  borderRadius: 2,
+                  cursor: "pointer",
+                }}
+              >
+                {h}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+
+  // ---- free-form status / hint line ----
+  const freeStatusLine = (
+    <div
+      style={{
+        fontSize: 12,
+        color: C.steel,
+        marginTop: 12,
+        lineHeight: 1.5,
+        textAlign: "center",
+        minHeight: 36,
+      }}
+    >
+      {ffMode === "erase" ? (
+        <>
+          <span style={{ color: C.red, fontWeight: 600 }}>Erasing</span> — tap or drag over any
+          painted cell to clear it.
+        </>
+      ) : ffSel ? (
+        <>
+          Painting stop{" "}
+          <span style={{ color: ffSel.color, fontWeight: 600 }}>
+            {ffSel.ord} · {ffSel.name}
+          </span>{" "}
+          at <strong>{ffHeight}</strong> high — drag to fill, drag over its own cells to clear.
+          <div style={{ marginTop: 4, fontSize: 11 }}>
+            <strong style={{ color: ffSel.color }}>{ffSel.placed}</strong> SCU placed for this stop.
+          </div>
+        </>
+      ) : (
+        <>Add a stop and select it, then paint the deck. Each cell = a stack {1}–{FF_MAX_H} high.</>
+      )}
+    </div>
+  );
+
+  // ---- free-form stops panel (replaces route + contracts) ----
+  const freeStopsPanel = (
+    <section style={{ width: "100%" }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "baseline",
+          marginBottom: 10,
+        }}
+      >
+        <h2 style={panelHeading}>Stops</h2>
+        {ffDestinations.length > 1 && (
+          <span style={{ fontSize: 11, color: C.steel }}>Reorder = unload sequence</span>
+        )}
+      </div>
+
+      <div
+        style={{
+          display: "flex",
+          gap: 6,
+          alignItems: "stretch",
+          marginBottom: 12,
+        }}
+      >
+        <div style={{ flex: "1 1 auto" }}>
+          <AutocompleteInput
+            value={ffStopInput}
+            placeholder="Add a drop-off…"
+            options={LOCATIONS}
+            onChange={setFfStopInput}
+          />
+        </div>
+        <button
+          onClick={() => {
+            addFreeStop(ffStopInput);
+            setFfStopInput("");
+          }}
+          disabled={!ffStopInput.trim()}
+          style={{
+            background: C.amber,
+            color: "#0C1117",
+            border: `1px solid ${C.amber}`,
+            fontFamily: "'Saira Condensed', sans-serif",
+            fontWeight: 700,
+            letterSpacing: "0.08em",
+            fontSize: 13,
+            padding: "0 14px",
+            borderRadius: 2,
+            cursor: "pointer",
+            textTransform: "uppercase",
+            opacity: ffStopInput.trim() ? 1 : 0.4,
+            flex: "0 0 auto",
+          }}
+        >
+          Add
+        </button>
+      </div>
+
+      {ffDestinations.length === 0 ? (
+        <div
+          style={{
+            border: `1px dashed ${C.panelEdge}`,
+            color: C.steel,
+            fontSize: 13,
+            padding: "20px 14px",
+            textAlign: "center",
+          }}
+        >
+          No stops yet. Add a drop-off above, select it, then paint its cargo on the deck.
+        </div>
+      ) : (
+        <div style={{ display: "grid", gap: 8 }}>
+          {ffDestinations.map((d) => {
+            const isSel = ffSelected === d.key;
+            return (
+              <div
+                key={d.key}
+                onClick={() => selectFreeStop(d.key)}
+                style={{
+                  background: C.panel,
+                  borderTop: `1px solid ${isSel ? d.color : C.panelEdge}`,
+                  borderRight: `1px solid ${isSel ? d.color : C.panelEdge}`,
+                  borderBottom: `1px solid ${isSel ? d.color : C.panelEdge}`,
+                  borderLeft: `4px solid ${d.color}`,
+                  padding: "10px 12px",
+                  cursor: "pointer",
+                  boxShadow: isSel ? `0 0 0 1px ${d.color}` : "none",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "baseline",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ display: "flex", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+                    <span style={{ ...stopChipStyle(true, d.color), width: 20, height: 20 }}>
+                      {d.ord}
+                    </span>
+                    <span
+                      style={{
+                        fontFamily: "'Saira Condensed', sans-serif",
+                        fontWeight: 700,
+                        fontSize: 16,
+                        letterSpacing: "0.04em",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {d.name}
+                    </span>
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: d.placed > 0 ? d.color : C.steel,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {d.placed} SCU
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      moveFreeStop(d.key, -1);
+                    }}
+                    disabled={d.ord === 1}
+                    style={iconBtn(d.ord === 1)}
+                    title="Earlier stop"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      moveFreeStop(d.key, 1);
+                    }}
+                    disabled={d.ord === ffDestinations.length}
+                    style={iconBtn(d.ord === ffDestinations.length)}
+                    title="Later stop"
+                  >
+                    ↓
+                  </button>
+                  {d.placed > 0 && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearFreeStopCells(d.key);
+                      }}
+                      style={smallBtn(C.steel)}
+                    >
+                      Clear deck
+                    </button>
+                  )}
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (armed === `ff-rm-${d.key}`) {
+                        setArmed(null);
+                        removeFreeStop(d.key);
+                      } else {
+                        arm(`ff-rm-${d.key}`);
+                      }
+                    }}
+                    style={{
+                      ...smallBtn(C.red),
+                      background: armed === `ff-rm-${d.key}` ? C.red : "transparent",
+                      color: armed === `ff-rm-${d.key}` ? "#0C1117" : C.red,
+                    }}
+                  >
+                    {armed === `ff-rm-${d.key}` ? "Confirm?" : "Remove"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {ffStops.length > 0 && (
+        <button
+          onClick={resetFree}
+          style={{
+            ...smallBtn(C.red),
+            background: armed === "ff-reset" ? C.red : "transparent",
+            color: armed === "ff-reset" ? "#0C1117" : C.red,
+            width: "100%",
+            marginTop: 16,
+            padding: "8px 0",
+          }}
+        >
+          {armed === "ff-reset" ? "Tap again to wipe free-form" : "Reset free-form"}
+        </button>
+      )}
+    </section>
+  );
+
   // ---- desktop: two-column layout ----
   if (isDesktop) {
     return (
@@ -2062,19 +2756,19 @@ export default function TaurusManifest() {
             alignItems: "flex-start",
           }}
         >
-          {/* left column: header + load bar + route + contracts */}
+          {/* left column: header + load bar + (route + contracts | free-form stops) */}
           <div style={{ flex: "1 1 380px", minWidth: 320, maxWidth: 520 }}>
             <div style={{ paddingBottom: 16, marginBottom: 16, borderBottom: `1px solid ${C.panelEdge}` }}>
               {headerInner}
             </div>
-            {leftColumn}
+            {isFree ? freeStopsPanel : leftColumn}
           </div>
 
           {/* right column: grid + vertical controls */}
           <div style={{ flex: "0 1 auto", display: "flex", gap: 16, alignItems: "flex-start" }}>
             <div style={{ width: gridWidth }}>
-              {deckBody}
-              {statusLine}
+              {isFree ? freeDeckBody : deckBody}
+              {isFree ? freeStatusLine : statusLine}
             </div>
             <div
               style={{
@@ -2087,10 +2781,19 @@ export default function TaurusManifest() {
                 top: 24,
               }}
             >
-              {renderModeButtons(true)}
-              {mode === "box" && renderBoxControls()}
-              {renderLayerTabs(true)}
-              {renderZoomControl()}
+              {isFree ? (
+                <>
+                  {renderFreeControls(true)}
+                  {renderZoomControl()}
+                </>
+              ) : (
+                <>
+                  {renderModeButtons(true)}
+                  {mode === "box" && renderBoxControls()}
+                  {renderLayerTabs(true)}
+                  {renderZoomControl()}
+                </>
+              )}
             </div>
           </div>
         </main>
@@ -2138,16 +2841,26 @@ export default function TaurusManifest() {
           alignItems: "flex-start",
         }}
       >
-        {/* route + contracts */}
-        <div style={{ flex: "1 1 300px", minWidth: 280 }}>{leftColumn}</div>
+        {/* route + contracts | free-form stops */}
+        <div style={{ flex: "1 1 300px", minWidth: 280 }}>{isFree ? freeStopsPanel : leftColumn}</div>
 
         {/* deck grid */}
         <section style={{ flex: "0 1 300px", margin: "0 auto", width: "100%", maxWidth: 320 }}>
-          {renderModeButtons(false)}
-          {mode === "box" && <div style={{ marginBottom: 10 }}>{renderBoxControls()}</div>}
-          <div style={{ marginBottom: 10 }}>{renderLayerTabs(false)}</div>
-          {deckBody}
-          {statusLine}
+          {isFree ? (
+            <>
+              <div style={{ marginBottom: 10 }}>{renderFreeControls(false)}</div>
+              {freeDeckBody}
+              {freeStatusLine}
+            </>
+          ) : (
+            <>
+              {renderModeButtons(false)}
+              {mode === "box" && <div style={{ marginBottom: 10 }}>{renderBoxControls()}</div>}
+              <div style={{ marginBottom: 10 }}>{renderLayerTabs(false)}</div>
+              {deckBody}
+              {statusLine}
+            </>
+          )}
         </section>
       </main>
     </div>
