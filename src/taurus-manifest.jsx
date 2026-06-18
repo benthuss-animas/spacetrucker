@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, Fragment } from "react";
 
 // ---- Ship registry ----
 // Each ship is one stackable "main" hold plus an optional flat "shielded" hold.
@@ -21,6 +21,16 @@ const SHIPS = {
     accent: "ARGO",
     title: "RAFT",
     main: { cols: 8, rows: 12, layers: 2 },
+    shield: null,
+  },
+  hermes: {
+    id: "hermes",
+    name: "RSI Hermes",
+    accent: "RSI",
+    title: "Hermes",
+    // aisle: visual-only center gap before this column (splits the deck into two
+    // lanes like the real ship). Capacity is unchanged — all 8×12×3 cells are usable.
+    main: { cols: 8, rows: 12, layers: 3, aisle: 4 },
     shield: null,
   },
 };
@@ -104,14 +114,14 @@ const BOX_DIMS = {
 };
 const BOX_SIZES = [1, 2, 4, 8, 16, 24, 32];
 
-const MISSION_COLORS = [
+// Colors assigned to destinations (stops) by route order.
+const DEST_COLORS = [
   "#4FC3F7", "#E57BD8", "#7ED491", "#F2A33C",
   "#EF6A5A", "#9D8CFF", "#E8D44D", "#4ED8C3",
+  "#F08FB0", "#8AD7F0", "#C0E66A", "#FFB066",
 ];
 
-const STORAGE_KEY = "taurus-manifest-v5"; // { activeShip, ships: { [id]: {missions, cells, boxes} } }
-const STORAGE_KEY_V4 = "taurus-manifest-v4"; // legacy single-ship (Taurus); migrated on first load
-const STORAGE_KEY_V3 = "taurus-manifest-v3"; // older single-ship; migrated on first load
+const STORAGE_KEY = "sc-cargo-manifest-dest-v1"; // { activeShip, ships: { [id]: {contracts, cells, boxes, route} } }
 
 // Common hauling drop-off locations. Free text is always allowed for anything missing.
 const LOCATIONS = [
@@ -163,7 +173,6 @@ const C = {
 };
 
 // Desktop grid zoom: grid renders at GRID_BASE_WIDTH * zoom px wide.
-// Base width chosen so 100% zoom matches the old 75% view.
 const GRID_BASE_WIDTH = 225;
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 2;
@@ -173,48 +182,22 @@ function uid() {
   return Math.random().toString(36).slice(2, 9);
 }
 
-// ---- contract helpers ----
-// Total SCU to load for a contract = sum of its pickup amounts.
-function missionScu(m) {
-  return (m.pickups || []).reduce((s, p) => s + (parseInt(p.scu, 10) || 0), 0);
+// ---- destination helpers ----
+// A destination is identified by its location name, case-insensitively, so the
+// same drop-off across different contracts aggregates into one stop.
+function destKey(loc) {
+  return (loc || "").trim().toLowerCase();
 }
-// 1-based stop number for a destination id within a contract (null if unknown).
-function destOrdinal(m, destId) {
-  if (!m || !destId) return null;
-  const i = (m.destinations || []).findIndex((d) => d.id === destId);
-  return i < 0 ? null : i + 1;
-}
-// commodity name for a pickup id within a contract (null if unknown).
-function commodityFor(m, pickupId) {
-  if (!m || !pickupId) return null;
-  const p = (m.pickups || []).find((x) => x.id === pickupId);
-  return p ? p.commodity || null : null;
+// Preferred display spelling: an exact match in LOCATIONS, else the given text.
+function canonicalName(loc) {
+  const t = (loc || "").trim();
+  const hit = LOCATIONS.find((l) => l.toLowerCase() === t.toLowerCase());
+  return hit || t;
 }
 // short uppercase code for a commodity name, e.g. "Medical Supplies" -> "MED".
 function commodityCode(name) {
   if (!name) return null;
   return name.replace(/[^A-Za-z]/g, "").slice(0, 3).toUpperCase() || null;
-}
-// small rounded tag drawn on placed cargo when showing commodities.
-function commodityBadge(code) {
-  return (
-    <span
-      style={{
-        fontSize: 8,
-        fontWeight: 700,
-        letterSpacing: "0.02em",
-        color: "rgba(0,0,0,0.85)",
-        background: "rgba(255,255,255,0.55)",
-        border: "1px solid rgba(0,0,0,0.6)",
-        borderRadius: 3,
-        padding: "1px 2px",
-        lineHeight: 1,
-        pointerEvents: "none",
-      }}
-    >
-      {code}
-    </span>
-  );
 }
 // Small circular stop-number badge drawn on placed cargo.
 function destBadge(n) {
@@ -242,54 +225,40 @@ function destBadge(n) {
   );
 }
 
-// Normalize any persisted mission (incl. legacy v3) into the v4 shape.
-function normalizeMission(m) {
-  const pickups =
-    m.pickups && m.pickups.length
-      ? m.pickups.map((p) => ({
-          id: p.id || uid(),
-          location: p.location || "",
-          commodity: p.commodity || m.commodity || "",
-          scu: parseInt(p.scu, 10) || 0,
-        }))
-      : [{ id: uid(), location: "", commodity: m.commodity || "", scu: parseInt(m.scu, 10) || 0 }];
-  let destinations;
-  if (m.destinations && m.destinations.length) {
-    destinations = m.destinations.map((d) =>
-      typeof d === "string"
-        ? { id: uid(), location: d, delivered: false }
-        : { id: d.id || uid(), location: d.location || "", delivered: !!d.delivered }
-    );
-  } else if (m.dest) {
-    destinations = [{ id: uid(), location: m.dest }];
-  } else {
-    destinations = [];
-  }
+// One delivery: a commodity + SCU going from an optional pickup to a drop-off.
+function emptyDelivery() {
+  return { id: uid(), commodity: "", scu: 0, pickup: "", dest: "", delivered: false };
+}
+function normalizeContract(c) {
+  const deliveries = (c.deliveries || []).map((d) => ({
+    id: d.id || uid(),
+    commodity: d.commodity || "",
+    scu: parseInt(d.scu, 10) || 0,
+    pickup: d.pickup || "",
+    dest: d.dest || "",
+    delivered: !!d.delivered,
+  }));
   return {
-    id: m.id || uid(),
-    name: m.name || "",
-    color: m.color,
-    delivered: !!m.delivered,
-    pickups,
-    destinations,
+    id: c.id || uid(),
+    name: c.name || "",
+    deliveries: deliveries.length ? deliveries : [emptyDelivery()],
   };
 }
 
-// Normalize one saved ship blob ({missions, cells, boxes}) into in-memory shape.
+// Normalize one saved ship blob ({contracts, cells, boxes, route}) into in-memory shape.
 function hydrate(data) {
-  const missions = (data.missions || []).map(normalizeMission);
-  // cell values: legacy string missionId -> { m, d: null, p: null }
+  const contracts = (data.contracts || []).map(normalizeContract);
   const cells = {};
-  for (const [k, v] of Object.entries(data.cells || {})) {
-    cells[k] = typeof v === "string" ? { m: v, d: null, p: null } : { p: null, ...v };
-  }
-  const boxes = (data.boxes || []).map((b) => ({ destId: null, pickupId: null, ...b }));
-  return { missions, cells, boxes };
+  for (const [k, v] of Object.entries(data.cells || {}))
+    cells[k] = typeof v === "string" ? { dest: v } : { dest: v.dest };
+  const boxes = (data.boxes || []).map((b) => ({ ...b }));
+  const route = Array.isArray(data.route) ? data.route.slice() : [];
+  return { contracts, cells, boxes, route };
 }
 
-// A single editable pickup: location, commodity, and SCU. Used by both the
+// A single editable delivery: commodity + SCU, pickup → drop-off. Used by the
 // add-contract form and the inline editor.
-function PickupRow({ p, i, onChange, onRemove, removeDisabled }) {
+function DeliveryRow({ d, i, onChange, onRemove, removeDisabled }) {
   return (
     <div
       style={{
@@ -304,17 +273,24 @@ function PickupRow({ p, i, onChange, onRemove, removeDisabled }) {
         <span style={{ ...stopNumStyle, width: 20, height: 20 }}>{i + 1}</span>
         <div style={{ flex: "1 1 auto" }}>
           <AutocompleteInput
-            value={p.location}
-            placeholder="Pickup location"
-            options={LOCATIONS}
-            onChange={(v) => onChange({ location: v })}
+            value={d.commodity}
+            placeholder="Commodity"
+            options={COMMODITIES}
+            onChange={(v) => onChange({ commodity: v })}
           />
         </div>
+        <input
+          value={d.scu || ""}
+          placeholder="SCU"
+          inputMode="numeric"
+          onChange={(e) => onChange({ scu: e.target.value.replace(/\D/g, "") })}
+          style={{ ...inputStyle, width: 64, flex: "0 0 auto" }}
+        />
         <button
           onClick={onRemove}
           disabled={removeDisabled}
           style={rowDelBtn(removeDisabled)}
-          title="Remove pickup"
+          title="Remove delivery"
         >
           ×
         </button>
@@ -322,19 +298,21 @@ function PickupRow({ p, i, onChange, onRemove, removeDisabled }) {
       <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
         <div style={{ flex: "1 1 auto" }}>
           <AutocompleteInput
-            value={p.commodity}
-            placeholder="Commodity"
-            options={COMMODITIES}
-            onChange={(v) => onChange({ commodity: v })}
+            value={d.pickup}
+            placeholder="Pickup (optional)"
+            options={LOCATIONS}
+            onChange={(v) => onChange({ pickup: v })}
           />
         </div>
-        <input
-          value={p.scu || ""}
-          placeholder="SCU"
-          inputMode="numeric"
-          onChange={(e) => onChange({ scu: e.target.value.replace(/\D/g, "") })}
-          style={{ ...inputStyle, width: 64, flex: "0 0 auto" }}
-        />
+        <span style={{ color: C.steel, fontWeight: 700 }}>→</span>
+        <div style={{ flex: "1 1 auto" }}>
+          <AutocompleteInput
+            value={d.dest}
+            placeholder="Drop-off"
+            options={LOCATIONS}
+            onChange={(v) => onChange({ dest: v })}
+          />
+        </div>
       </div>
     </div>
   );
@@ -342,29 +320,23 @@ function PickupRow({ p, i, onChange, onRemove, removeDisabled }) {
 
 export default function TaurusManifest() {
   const [shipId, setShipId] = useState(DEFAULT_SHIP);
-  const [missions, setMissions] = useState([]);
-  const [cells, setCells] = useState({}); // freehand: { cellIndex: missionId }
-  const [boxes, setBoxes] = useState([]); // stamped: {id, missionId, size, rot, grid, layer, row, col}
-  // saved manifests for the ships that aren't the active one (active lives in the
-  // missions/cells/boxes state above so existing setters stay untouched).
+  const [contracts, setContracts] = useState([]);
+  const [cells, setCells] = useState({}); // freehand: { cellIndex: { dest } }
+  const [boxes, setBoxes] = useState([]); // stamped: {id, dest, size, rot, grid, layer, row, col}
+  const [route, setRoute] = useState([]); // ordered destKeys (the unload sequence)
+  // saved manifests for the ships that aren't the active one.
   const shipStore = useRef({});
-  const [selectedId, setSelectedId] = useState(null);
-  const [destId, setDestId] = useState(null); // active destination (stop) for new placements
-  const [pickupId, setPickupId] = useState(null); // active pickup (commodity) for new placements
-  const [labelMode, setLabelMode] = useState("stop"); // grid badge: "stop" | "commodity"
+  const [selectedDest, setSelectedDest] = useState(null); // active stop (destKey) for placements
   const [editingId, setEditingId] = useState(null); // contract being inline-edited
-  const [layer, setLayer] = useState(0); // 0..2 main, 3 = shielded
-  const [mode, setMode] = useState("paint"); // "paint" | "box"
+  const [layer, setLayer] = useState(0); // 0..n main, n = shielded
+  const [mode, setMode] = useState("paint"); // "paint" | "box" | "erase"
   const [boxSize, setBoxSize] = useState(4);
   const [boxRot, setBoxRot] = useState(false);
   const [hoverIdx, setHoverIdx] = useState(null); // cell under pointer (box-stamp preview)
   const [placeMsg, setPlaceMsg] = useState(null);
-  const [form, setForm] = useState({
-    name: "",
-    pickups: [{ location: "", commodity: "", scu: "" }],
-    destinations: [{ location: "" }],
-  });
+  const [form, setForm] = useState({ name: "", deliveries: [emptyDelivery()] });
   const [showForm, setShowForm] = useState(false);
+  const [showContracts, setShowContracts] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [isDesktop, setIsDesktop] = useState(
@@ -372,8 +344,6 @@ export default function TaurusManifest() {
   );
 
   // ---- active-ship geometry ----
-  // Destructured to the same names the rest of the component already uses, so
-  // geometry becomes ship-driven without touching every call site.
   const geo = useMemo(() => makeGeo(SHIPS[shipId] || SHIPS[DEFAULT_SHIP]), [shipId]);
   const {
     main: MAIN, shield: SHIELD, mainPerLayer: MAIN_PER_LAYER, shieldBase: SHIELD_BASE,
@@ -394,7 +364,7 @@ export default function TaurusManifest() {
   const dragRef = useRef({ active: false, erase: false });
   const saveTimer = useRef(null);
   const msgTimer = useRef(null);
-  const [armed, setArmed] = useState(null); // "reset" | "rm-<missionId>"
+  const [armed, setArmed] = useState(null); // "reset" | "rm-<contractId>"
   const armTimer = useRef(null);
 
   function arm(key) {
@@ -403,20 +373,20 @@ export default function TaurusManifest() {
     armTimer.current = setTimeout(() => setArmed(null), 3000);
   }
 
-  // load the active ship's manifest into the working state
   function applyShipData(id, d) {
     setShipId(id);
-    setMissions(d.missions);
+    setContracts(d.contracts);
     setCells(d.cells);
     setBoxes(d.boxes);
+    setRoute(d.route);
   }
 
   // ---- load / save ----
   useEffect(() => {
-    const empty = () => ({ missions: [], cells: {}, boxes: [] });
+    const empty = () => ({ contracts: [], cells: {}, boxes: [], route: [] });
     (async () => {
       try {
-        const result = await window.storage.get(STORAGE_KEY); // v5: per-ship
+        const result = await window.storage.get(STORAGE_KEY);
         if (result && result.value) {
           const data = JSON.parse(result.value);
           const saved = data.ships || {};
@@ -425,19 +395,6 @@ export default function TaurusManifest() {
           shipStore.current = store;
           const active = SHIPS[data.activeShip] ? data.activeShip : DEFAULT_SHIP;
           applyShipData(active, store[active]);
-          setLoaded(true);
-          return;
-        }
-        // migrate a legacy single-ship manifest (v4, then v3) into the Taurus slot
-        let legacy = await window.storage.get(STORAGE_KEY_V4);
-        if (!legacy || !legacy.value) legacy = await window.storage.get(STORAGE_KEY_V3);
-        if (legacy && legacy.value) {
-          const taurus = hydrate(JSON.parse(legacy.value));
-          const store = {};
-          for (const id of SHIP_IDS) store[id] = id === "taurus" ? taurus : empty();
-          shipStore.current = store;
-          applyShipData("taurus", taurus);
-          flash("Imported your previous manifest.");
         }
       } catch (e) {
         // no saved manifest yet
@@ -451,28 +408,26 @@ export default function TaurusManifest() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
       try {
-        const ships = { ...shipStore.current, [shipId]: { missions, cells, boxes } };
+        const ships = { ...shipStore.current, [shipId]: { contracts, cells, boxes, route } };
         await window.storage.set(STORAGE_KEY, JSON.stringify({ activeShip: shipId, ships }));
       } catch (e) {
         console.error("Save failed", e);
       }
     }, 500);
     return () => clearTimeout(saveTimer.current);
-  }, [missions, cells, boxes, shipId, loaded]);
+  }, [contracts, cells, boxes, route, shipId, loaded]);
 
   // switch the active ship: stash the current manifest, load the target's.
   function switchShip(nextId) {
     if (nextId === shipId || !SHIPS[nextId]) return;
-    shipStore.current = { ...shipStore.current, [shipId]: { missions, cells, boxes } };
-    const next = shipStore.current[nextId] || { missions: [], cells: {}, boxes: [] };
-    setMissions(next.missions);
+    shipStore.current = { ...shipStore.current, [shipId]: { contracts, cells, boxes, route } };
+    const next = shipStore.current[nextId] || { contracts: [], cells: {}, boxes: [], route: [] };
+    setContracts(next.contracts);
     setCells(next.cells);
     setBoxes(next.boxes);
+    setRoute(next.route);
     setShipId(nextId);
-    // reset placement-related UI so nothing points at the old ship's data
-    setSelectedId(null);
-    setDestId(null);
-    setPickupId(null);
+    setSelectedDest(null);
     setEditingId(null);
     setLayer(0);
     setMode("paint");
@@ -487,16 +442,52 @@ export default function TaurusManifest() {
     msgTimer.current = setTimeout(() => setPlaceMsg(null), 1800);
   }
 
-  // ---- combined occupancy: cellIdx -> {missionId, boxId, size, anchorOnLayer} ----
+  // ---- aggregate deliveries into global destinations (stops) ----
+  // key -> { key, name, totalScu, commodities: {commodity: scu}, contractIds: Set }
+  const destAgg = useMemo(() => {
+    const map = {};
+    for (const c of contracts) {
+      for (const d of c.deliveries) {
+        if (d.delivered) continue;
+        const loc = (d.dest || "").trim();
+        if (!loc) continue;
+        const scu = parseInt(d.scu, 10) || 0;
+        if (scu <= 0) continue;
+        const key = destKey(loc);
+        if (!map[key])
+          map[key] = { key, name: canonicalName(loc), totalScu: 0, commodities: {}, contractIds: new Set() };
+        map[key].totalScu += scu;
+        const com = (d.commodity || "").trim() || "Unspecified";
+        map[key].commodities[com] = (map[key].commodities[com] || 0) + scu;
+        map[key].contractIds.add(c.id);
+      }
+    }
+    return map;
+  }, [contracts]);
+
+  // keep the route in sync with the live set of destinations (preserve order,
+  // append new stops, drop ones that no longer exist).
+  useEffect(() => {
+    if (!loaded) return;
+    setRoute((prev) => {
+      const keys = Object.keys(destAgg);
+      const kept = prev.filter((k) => keys.includes(k));
+      const added = keys.filter((k) => !kept.includes(k));
+      const next = [...kept, ...added];
+      if (next.length === prev.length && next.every((k, i) => k === prev[i])) return prev;
+      return next;
+    });
+  }, [destAgg, loaded]);
+
+  // ---- combined occupancy: cellIdx -> { dest, boxId, size, anchor } ----
   const occ = useMemo(() => {
     const map = {};
     for (const [k, v] of Object.entries(cells)) {
-      map[k] = { missionId: v.m, destId: v.d ?? null, pickupId: v.p ?? null, boxId: null };
+      map[k] = { dest: v.dest ?? null, boxId: null };
     }
     for (const b of boxes) {
       const idxs = boxCellIndices(b);
       if (!idxs) continue;
-      // anchor cell per layer = min idx on that layer for the label
       const perLayerMin = {};
       for (const i of idxs) {
         const d = decodeIdx(i);
@@ -505,231 +496,182 @@ export default function TaurusManifest() {
       }
       const anchors = new Set(Object.values(perLayerMin));
       for (const i of idxs) {
-        map[i] = {
-          missionId: b.missionId,
-          destId: b.destId ?? null,
-          pickupId: b.pickupId ?? null,
-          boxId: b.id,
-          size: b.size,
-          anchor: anchors.has(i),
-        };
+        map[i] = { dest: b.dest ?? null, boxId: b.id, size: b.size, anchor: anchors.has(i) };
       }
     }
     return map;
   }, [cells, boxes, geo]);
 
   const totalAllocated = Object.keys(occ).length;
-  const missionById = Object.fromEntries(missions.map((m) => [m.id, m]));
-  const selected = selectedId ? missionById[selectedId] : null;
 
-  const allocFor = useCallback(
-    (id) => Object.values(occ).filter((o) => o.missionId === id).length,
-    [occ]
+  // SCU placed on the deck per destination key.
+  const placedByDest = useMemo(() => {
+    const m = {};
+    for (const o of Object.values(occ)) if (o.dest) m[o.dest] = (m[o.dest] || 0) + 1;
+    return m;
+  }, [occ]);
+
+  // ordered, colored destination list (the route)
+  const destinations = useMemo(
+    () =>
+      route
+        .map((key, i) => {
+          const agg = destAgg[key];
+          if (!agg) return null;
+          return {
+            ...agg,
+            ord: i + 1,
+            color: DEST_COLORS[i % DEST_COLORS.length],
+            placed: placedByDest[key] || 0,
+          };
+        })
+        .filter(Boolean),
+    [route, destAgg, placedByDest]
+  );
+  const destByKey = useMemo(
+    () => Object.fromEntries(destinations.map((d) => [d.key, d])),
+    [destinations]
   );
 
-  // ---- mission actions ----
-  const formScu = form.pickups.reduce((s, p) => s + (parseInt(p.scu, 10) || 0), 0);
-  const formValid = !!form.name.trim() && formScu > 0;
+  // drop a brush selection that no longer points at a live stop
+  useEffect(() => {
+    if (selectedDest && !destByKey[selectedDest]) setSelectedDest(null);
+  }, [selectedDest, destByKey]);
 
-  function addMission() {
+  const selDest = selectedDest ? destByKey[selectedDest] : null;
+  const totalCargo = destinations.reduce((s, d) => s + d.totalScu, 0);
+
+  // ---- contract form ----
+  const formScu = form.deliveries.reduce((s, d) => s + (parseInt(d.scu, 10) || 0), 0);
+  const formValid = form.deliveries.some(
+    (d) => d.dest.trim() && (parseInt(d.scu, 10) || 0) > 0
+  );
+
+  function addContract() {
     if (!formValid) return;
-    const used = new Set(missions.map((m) => m.color));
-    const color =
-      MISSION_COLORS.find((c) => !used.has(c)) ||
-      MISSION_COLORS[missions.length % MISSION_COLORS.length];
-    const pickups = form.pickups
-      .filter((p) => p.location.trim() || p.commodity.trim() || parseInt(p.scu, 10))
-      .map((p) => ({
+    const deliveries = form.deliveries
+      .filter((d) => d.dest.trim() && (parseInt(d.scu, 10) || 0) > 0)
+      .map((d) => ({
         id: uid(),
-        location: p.location.trim(),
-        commodity: p.commodity.trim(),
-        scu: parseInt(p.scu, 10) || 0,
+        commodity: d.commodity.trim(),
+        scu: parseInt(d.scu, 10) || 0,
+        pickup: d.pickup.trim(),
+        dest: d.dest.trim(),
+        delivered: false,
       }));
-    const destinations = form.destinations
-      .filter((d) => d.location.trim())
-      .map((d) => ({ id: uid(), location: d.location.trim() }));
-    const m = {
+    const c = {
       id: uid(),
-      name: form.name.trim(),
-      color,
-      delivered: false,
-      pickups: pickups.length ? pickups : [{ id: uid(), location: "", commodity: "", scu: formScu }],
-      destinations,
+      name: form.name.trim() || `Contract ${contracts.length + 1}`,
+      deliveries,
     };
-    setMissions((prev) => [...prev, m]);
-    setSelectedId(m.id);
-    setDestId(destinations[0]?.id ?? null);
-    setPickupId(m.pickups[0]?.id ?? null);
-    setForm({
-      name: "",
-      pickups: [{ location: "", commodity: "", scu: "" }],
-      destinations: [{ location: "" }],
-    });
+    setContracts((prev) => [...prev, c]);
+    setForm({ name: "", deliveries: [emptyDelivery()] });
     setShowForm(false);
   }
 
-  function clearMissionCargo(id) {
-    setCells((prev) => {
-      const next = {};
-      for (const [k, v] of Object.entries(prev)) if (v.m !== id) next[k] = v;
-      return next;
-    });
-    setBoxes((prev) => prev.filter((b) => b.missionId !== id));
-  }
-
-  // pick a contract and default its active stop to the first destination
-  function selectMission(id) {
-    setEditingId(null);
-    if (selectedId === id) {
-      setSelectedId(null);
-      setDestId(null);
-      setPickupId(null);
-      return;
-    }
-    setSelectedId(id);
-    const dests = missionById[id]?.destinations || [];
-    setDestId((dests.find((d) => !d.delivered) || dests[0])?.id ?? null);
-    setPickupId(missionById[id]?.pickups?.[0]?.id ?? null);
-  }
+  // ---- contract-form row editing ----
+  const setFormDelivery = (i, patch) =>
+    setForm((f) => ({
+      ...f,
+      deliveries: f.deliveries.map((d, j) => (j === i ? { ...d, ...patch } : d)),
+    }));
+  const addFormDelivery = () =>
+    setForm((f) => ({ ...f, deliveries: [...f.deliveries, emptyDelivery()] }));
+  const removeFormDelivery = (i) =>
+    setForm((f) => ({
+      ...f,
+      deliveries: f.deliveries.length > 1 ? f.deliveries.filter((_, j) => j !== i) : f.deliveries,
+    }));
 
   // ---- inline editing of an existing contract (live) ----
-  const updateMission = (id, patch) =>
-    setMissions((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
-  const setMissionPickup = (id, i, patch) =>
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id ? { ...m, pickups: m.pickups.map((p, j) => (j === i ? { ...p, ...patch } : p)) } : m
+  const updateContract = (id, patch) =>
+    setContracts((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  const setContractDelivery = (id, i, patch) =>
+    setContracts((prev) =>
+      prev.map((c) =>
+        c.id === id
+          ? { ...c, deliveries: c.deliveries.map((d, j) => (j === i ? { ...d, ...patch } : d)) }
+          : c
       )
     );
-  const addMissionPickup = (id) =>
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id
-          ? { ...m, pickups: [...m.pickups, { id: uid(), location: "", commodity: "", scu: 0 }] }
-          : m
+  const addContractDelivery = (id) =>
+    setContracts((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, deliveries: [...c.deliveries, emptyDelivery()] } : c))
+    );
+  const removeContractDelivery = (id, i) =>
+    setContracts((prev) =>
+      prev.map((c) =>
+        c.id === id && c.deliveries.length > 1
+          ? { ...c, deliveries: c.deliveries.filter((_, j) => j !== i) }
+          : c
       )
     );
-  // removing a pickup also clears any cargo tagged to it
-  const removeMissionPickup = (id, i) => {
-    const mm = missionById[id];
-    if (!mm || mm.pickups.length <= 1) return;
-    const removedId = mm.pickups[i]?.id;
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id ? { ...m, pickups: m.pickups.filter((_, j) => j !== i) } : m
-      )
-    );
-    if (removedId) {
-      setCells((prev) => {
-        const next = {};
-        for (const [k, v] of Object.entries(prev))
-          next[k] = v.p === removedId ? { ...v, p: null } : v;
-        return next;
-      });
-      setBoxes((prev) => prev.map((b) => (b.pickupId === removedId ? { ...b, pickupId: null } : b)));
-      if (pickupId === removedId) setPickupId(null);
-    }
-  };
-  const setMissionDest = (id, i, patch) =>
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id
-          ? { ...m, destinations: m.destinations.map((d, j) => (j === i ? { ...d, ...patch } : d)) }
-          : m
-      )
-    );
-  const addMissionDest = (id) =>
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id ? { ...m, destinations: [...m.destinations, { id: uid(), location: "" }] } : m
-      )
-    );
-  // removing a stop also clears any cargo tagged to it
-  const removeMissionDest = (id, i) => {
-    const mm = missionById[id];
-    if (!mm || mm.destinations.length <= 1) return;
-    const removedId = mm.destinations[i]?.id;
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id ? { ...m, destinations: m.destinations.filter((_, j) => j !== i) } : m
-      )
-    );
-    if (removedId) {
-      setCells((prev) => {
-        const next = {};
-        for (const [k, v] of Object.entries(prev))
-          next[k] = v.d === removedId ? { ...v, d: null } : v;
-        return next;
-      });
-      setBoxes((prev) => prev.map((b) => (b.destId === removedId ? { ...b, destId: null } : b)));
-      if (destId === removedId) setDestId(null);
-    }
-  };
 
-  // ---- contract-form row editing ----
-  const setPickup = (i, patch) =>
-    setForm((f) => ({ ...f, pickups: f.pickups.map((p, j) => (j === i ? { ...p, ...patch } : p)) }));
-  const addPickup = () =>
-    setForm((f) => ({ ...f, pickups: [...f.pickups, { location: "", commodity: "", scu: "" }] }));
-  const removePickup = (i) =>
-    setForm((f) => ({
-      ...f,
-      pickups: f.pickups.length > 1 ? f.pickups.filter((_, j) => j !== i) : f.pickups,
-    }));
-  const setDest = (i, patch) =>
-    setForm((f) => ({
-      ...f,
-      destinations: f.destinations.map((d, j) => (j === i ? { ...d, ...patch } : d)),
-    }));
-  const addDest = () =>
-    setForm((f) => ({ ...f, destinations: [...f.destinations, { location: "" }] }));
-  const removeDest = (i) =>
-    setForm((f) => ({
-      ...f,
-      destinations:
-        f.destinations.length > 1 ? f.destinations.filter((_, j) => j !== i) : f.destinations,
-    }));
-
-  function markDelivered(id) {
-    clearMissionCargo(id);
-    setMissions((prev) => prev.map((m) => (m.id === id ? { ...m, delivered: true } : m)));
+  function removeContract(id) {
+    setContracts((prev) => prev.filter((c) => c.id !== id));
     if (editingId === id) setEditingId(null);
-    if (selectedId === id) setSelectedId(null);
   }
 
-  // check off a single stop: mark it delivered and clear the cargo tagged to it
-  function toggleDestDelivered(id, dId) {
-    const mm = missionById[id];
-    const dest = mm?.destinations.find((d) => d.id === dId);
-    const nowDelivered = !dest?.delivered;
-    setMissions((prev) =>
-      prev.map((m) =>
-        m.id === id
+  // toggle one delivery's delivered flag; clearing cargo is handled per-stop.
+  function toggleDeliveryDone(id, i) {
+    setContracts((prev) =>
+      prev.map((c) =>
+        c.id === id
           ? {
-              ...m,
-              destinations: m.destinations.map((d) =>
-                d.id === dId ? { ...d, delivered: nowDelivered } : d
+              ...c,
+              deliveries: c.deliveries.map((d, j) =>
+                j === i ? { ...d, delivered: !d.delivered } : d
               ),
             }
-          : m
+          : c
       )
     );
-    if (nowDelivered) {
-      setCells((prev) => {
-        const next = {};
-        for (const [k, v] of Object.entries(prev))
-          if (!(v.m === id && v.d === dId)) next[k] = v;
-        return next;
-      });
-      setBoxes((prev) => prev.filter((b) => !(b.missionId === id && b.destId === dId)));
-    }
   }
 
-  function removeMission(id) {
-    clearMissionCargo(id);
-    setMissions((prev) => prev.filter((m) => m.id !== id));
-    if (editingId === id) setEditingId(null);
-    if (selectedId === id) setSelectedId(null);
+  // ---- route / stop actions ----
+  function selectStop(key) {
+    setSelectedDest((cur) => (cur === key ? null : key));
+  }
+
+  function moveStop(key, dir) {
+    setRoute((prev) => {
+      const i = prev.indexOf(key);
+      if (i < 0) return prev;
+      const j = i + dir;
+      if (j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      [next[i], next[j]] = [next[j], next[i]];
+      return next;
+    });
+  }
+
+  // mark a whole stop delivered: flag every delivery to it, clear its deck cargo.
+  function deliverStop(key) {
+    setContracts((prev) =>
+      prev.map((c) => ({
+        ...c,
+        deliveries: c.deliveries.map((d) =>
+          destKey(d.dest) === key ? { ...d, delivered: true } : d
+        ),
+      }))
+    );
+    setCells((prev) => {
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) if (v.dest !== key) next[k] = v;
+      return next;
+    });
+    setBoxes((prev) => prev.filter((b) => b.dest !== key));
+    if (selectedDest === key) setSelectedDest(null);
+  }
+
+  // clear just the placed cargo for a stop (leaves the contract intact)
+  function clearStopCargo(key) {
+    setCells((prev) => {
+      const next = {};
+      for (const [k, v] of Object.entries(prev)) if (v.dest !== key) next[k] = v;
+      return next;
+    });
+    setBoxes((prev) => prev.filter((b) => b.dest !== key));
   }
 
   function resetAll() {
@@ -738,10 +680,11 @@ export default function TaurusManifest() {
       return;
     }
     setArmed(null);
-    setMissions([]);
+    setContracts([]);
     setCells({});
     setBoxes([]);
-    setSelectedId(null);
+    setRoute([]);
+    setSelectedDest(null);
   }
 
   // ---- placement ----
@@ -750,10 +693,10 @@ export default function TaurusManifest() {
   }
 
   function paintCell(idx) {
-    if (!selectedId) return;
+    if (!selectedDest) return;
     const o = occ[idx];
     if (dragRef.current.erase) {
-      if (o && o.missionId === selectedId) {
+      if (o && o.dest === selectedDest) {
         if (o.boxId) removeBox(o.boxId);
         else
           setCells((prev) => {
@@ -768,12 +711,12 @@ export default function TaurusManifest() {
         flash("Unsupported — cargo must rest on the floor or cargo below.");
         return;
       }
-      setCells((prev) => ({ ...prev, [idx]: { m: selectedId, d: destId, p: pickupId } }));
+      setCells((prev) => ({ ...prev, [idx]: { dest: selectedDest } }));
     }
   }
 
   function stampBox(idx) {
-    if (!selectedId) return;
+    if (!selectedDest) return;
     const o = occ[idx];
     if (o) {
       flash("Cell occupied — switch to ERASE to remove cargo.");
@@ -793,7 +736,6 @@ export default function TaurusManifest() {
       return;
     }
 
-    // clamp anchor so footprint stays in bounds (forgiving taps near edges)
     const maxRow = (d.grid === "shield" ? SHIELD.rows : MAIN.rows) - len;
     const maxCol = (d.grid === "shield" ? SHIELD.cols : MAIN.cols) - wid;
     if (maxRow < 0 || maxCol < 0) {
@@ -805,9 +747,7 @@ export default function TaurusManifest() {
 
     const box = {
       id: uid(),
-      missionId: selectedId,
-      destId,
-      pickupId,
+      dest: selectedDest,
       size: boxSize,
       rot: boxRot,
       grid: d.grid,
@@ -826,7 +766,6 @@ export default function TaurusManifest() {
         return;
       }
     }
-    // the box's bottom layer must be fully supported (floor or cargo beneath)
     if (box.grid === "main" && box.layer > 0) {
       const supported = idxs
         .filter((i) => decodeIdx(i).layer === box.layer)
@@ -860,7 +799,7 @@ export default function TaurusManifest() {
   }
 
   function onGridPointerDown(e) {
-    if (mode !== "erase" && !selectedId) return;
+    if (mode !== "erase" && !selectedDest) return;
     const idx = cellFromPoint(e.clientX, e.clientY);
     if (idx === null) return;
     if (mode === "box") {
@@ -874,14 +813,14 @@ export default function TaurusManifest() {
     }
     const o = occ[idx];
     dragRef.current.active = true;
-    dragRef.current.erase = !!(o && o.missionId === selectedId);
+    dragRef.current.erase = !!(o && o.dest === selectedDest);
     paintCell(idx);
   }
 
   function onGridPointerMove(e) {
     const idx = cellFromPoint(e.clientX, e.clientY);
     if (mode === "box") {
-      setHoverIdx(idx); // drives the placement-footprint ghost
+      setHoverIdx(idx);
       return;
     }
     if (!dragRef.current.active) return;
@@ -899,8 +838,6 @@ export default function TaurusManifest() {
     return () => window.removeEventListener("pointerup", endDrag);
   }, []);
 
-  const activeMissions = missions.filter((m) => !m.delivered);
-  const deliveredMissions = missions.filter((m) => m.delivered);
   const isShielded = hasShield && layer === shieldTabIdx;
 
   const layerScu = (ln) => {
@@ -918,13 +855,10 @@ export default function TaurusManifest() {
   const fpH = BOX_DIMS[boxSize][2];
 
   // ---- box-stamp hover ghost: footprint outline on the displayed layer ----
-  // Returns { map: {cellIdx: {top,right,bottom,left}}, valid } or null.
   const preview = useMemo(() => {
-    if (mode !== "box" || !selectedId || hoverIdx == null) return null;
+    if (mode !== "box" || !selectedDest || hoverIdx == null) return null;
     const d = decodeIdx(hoverIdx);
-    // only preview on the hold/layer currently shown
-    if (isShielded ? d.grid !== "shield" : d.grid !== "main" || d.layer !== layer)
-      return null;
+    if (isShielded ? d.grid !== "shield" : d.grid !== "main" || d.layer !== layer) return null;
 
     const [lenRaw, widRaw, h] = BOX_DIMS[boxSize];
     const len = boxRot ? widRaw : lenRaw;
@@ -942,19 +876,10 @@ export default function TaurusManifest() {
     if (isShield && h > 1) valid = false;
     if (!isShield && d.layer + h > MAIN.layers) valid = false;
 
-    // collision check across all layers the box would occupy
-    const box = {
-      size: boxSize,
-      rot: boxRot,
-      grid: d.grid,
-      layer: isShield ? 0 : d.layer,
-      row,
-      col,
-    };
+    const box = { size: boxSize, rot: boxRot, grid: d.grid, layer: isShield ? 0 : d.layer, row, col };
     const idxs = boxCellIndices(box);
     if (!idxs) valid = false;
     else if (idxs.some((i) => occ[i])) valid = false;
-    // bottom layer must be supported from below
     else if (
       !isShield &&
       d.layer > 0 &&
@@ -962,13 +887,10 @@ export default function TaurusManifest() {
     )
       valid = false;
 
-    // footprint cells on the displayed layer only, with edge flags
     const map = {};
     for (let r = 0; r < len; r++) {
       for (let c = 0; c < wid; c++) {
-        const idx = isShield
-          ? shieldIdx(row + r, col + c)
-          : mainIdx(d.layer, row + r, col + c);
+        const idx = isShield ? shieldIdx(row + r, col + c) : mainIdx(d.layer, row + r, col + c);
         map[idx] = {
           top: r === 0,
           bottom: r === len - 1,
@@ -979,11 +901,14 @@ export default function TaurusManifest() {
       }
     }
     return { map, valid };
-  }, [mode, selectedId, hoverIdx, boxSize, boxRot, layer, isShielded, occ, geo]);
+  }, [mode, selectedDest, hoverIdx, boxSize, boxRot, layer, isShielded, occ, geo]);
 
   // ---- render one grid ----
   function renderGrid(cols, rows, baseOf, belowBaseOf) {
     const count = cols * rows;
+    // Visual-only center aisle for the main grid (e.g. Hermes split deck). The gap
+    // is inserted before column `aisle`; all cells remain usable so capacity is unchanged.
+    const aisle = baseOf < SHIELD_BASE && MAIN.aisle > 0 && MAIN.aisle < cols ? MAIN.aisle : 0;
     return (
       <div
         onPointerDown={onGridPointerDown}
@@ -991,38 +916,38 @@ export default function TaurusManifest() {
         onPointerLeave={() => setHoverIdx(null)}
         style={{
           touchAction:
-            (mode === "paint" && selectedId) || mode === "erase" ? "none" : "auto",
+            (mode === "paint" && selectedDest) || mode === "erase" ? "none" : "auto",
           display: "grid",
-          gridTemplateColumns: `repeat(${cols}, 1fr)`,
+          gridTemplateColumns: aisle
+            ? `repeat(${aisle}, 1fr) 20px repeat(${cols - aisle}, 1fr)`
+            : `repeat(${cols}, 1fr)`,
           gap: 3,
           background: "#080C11",
           border: `1px solid ${C.panelEdge}`,
           borderRadius: isShielded ? 6 : "14px 14px 2px 2px",
           padding: 6,
-          cursor: selectedId || mode === "erase" ? "crosshair" : "default",
+          cursor: selectedDest || mode === "erase" ? "crosshair" : "default",
           userSelect: "none",
         }}
       >
         {Array.from({ length: count }, (_, i) => {
           const idx = baseOf + i;
           const o = occ[idx];
-          const m = o ? missionById[o.missionId] : null;
-          const dnum = m ? destOrdinal(m, o.destId) : null;
-          const commodity = m ? commodityFor(m, o.pickupId) : null;
-          // on-cell badge follows the label toggle (stop number vs commodity code)
-          const badge =
-            labelMode === "commodity"
-              ? (commodity && commodityBadge(commodityCode(commodity)))
-              : dnum != null && destBadge(dnum);
-          const titleText = m
-            ? `${m.name}${commodity ? ` · ${commodity}` : ""}${dnum != null ? ` → stop ${dnum}` : ""}`
+          const dst = o && o.dest ? destByKey[o.dest] : null;
+          const color = dst ? dst.color : null;
+          const dnum = dst ? dst.ord : null;
+          const titleText = dst
+            ? `Stop ${dst.ord} · ${dst.name}`
+            : o
+            ? "Placed (stop removed)"
             : undefined;
           const pv = preview && preview.map[idx];
           const pvColor = preview && (preview.valid ? C.amber : C.red);
           let ghost = null;
-          if (!m && belowBaseOf !== null) {
+          if (!color && belowBaseOf !== null) {
             const below = occ[belowBaseOf + i];
-            if (below && missionById[below.missionId]) ghost = missionById[below.missionId].color;
+            const belowDst = below && below.dest ? destByKey[below.dest] : null;
+            if (belowDst) ghost = belowDst.color;
           }
           // column stack (floor -> top) for main grid cells
           const isMainGrid = baseOf < SHIELD_BASE;
@@ -1032,11 +957,12 @@ export default function TaurusManifest() {
             const col = i % cols;
             stack = Array.from({ length: deckLayers }, (_, l) => {
               const so = occ[mainIdx(l, row, col)];
-              return so && missionById[so.missionId] ? missionById[so.missionId].color : null;
+              const sd = so && so.dest ? destByKey[so.dest] : null;
+              return sd ? sd.color : null;
             });
             if (!stack.some(Boolean)) stack = null;
           }
-          return (
+          const cell = (
             <div
               key={idx}
               data-idx={idx}
@@ -1044,13 +970,13 @@ export default function TaurusManifest() {
               style={{
                 aspectRatio: "1",
                 position: "relative",
-                background: m
-                  ? m.color
+                background: color
+                  ? color
                   : ghost
                   ? `repeating-linear-gradient(45deg, ${ghost}33 0 4px, transparent 4px 8px)`
                   : C.panel,
-                opacity: m && selectedId && o.missionId !== selectedId ? 0.45 : 1,
-                border: m
+                opacity: color && selectedDest && o.dest !== selectedDest ? 0.45 : 1,
+                border: color
                   ? o.boxId
                     ? "1px solid rgba(0,0,0,0.55)"
                     : "1px solid rgba(0,0,0,0.3)"
@@ -1062,20 +988,22 @@ export default function TaurusManifest() {
               }}
             >
               {o && o.boxId && o.anchor
-                ? badge || (
-                    <span
-                      style={{
-                        fontSize: 9,
-                        fontWeight: 600,
-                        color: "rgba(0,0,0,0.65)",
-                        pointerEvents: "none",
-                      }}
-                    >
-                      {o.size}
-                    </span>
-                  )
+                ? dnum != null
+                  ? destBadge(dnum)
+                  : (
+                      <span
+                        style={{
+                          fontSize: 9,
+                          fontWeight: 600,
+                          color: "rgba(0,0,0,0.65)",
+                          pointerEvents: "none",
+                        }}
+                      >
+                        {o.size}
+                      </span>
+                    )
                 : null}
-              {o && !o.boxId && badge}
+              {o && !o.boxId && dnum != null && destBadge(dnum)}
               {stack && (
                 <div
                   style={{
@@ -1123,14 +1051,23 @@ export default function TaurusManifest() {
                   }}
                 >
                   {pv.anchor && (
-                    <span style={{ fontSize: 10, fontWeight: 700, color: pvColor }}>
-                      {boxSize}
-                    </span>
+                    <span style={{ fontSize: 10, fontWeight: 700, color: pvColor }}>{boxSize}</span>
                   )}
                 </div>
               )}
             </div>
           );
+          // Drop a transparent spacer after the last column before the aisle so the
+          // deck reads as two lanes; it occupies the fixed gap track in each row.
+          if (aisle && i % cols === aisle - 1) {
+            return (
+              <Fragment key={`row-${idx}`}>
+                {cell}
+                <div aria-hidden style={{ pointerEvents: "none" }} />
+              </Fragment>
+            );
+          }
+          return cell;
         })}
       </div>
     );
@@ -1143,14 +1080,7 @@ export default function TaurusManifest() {
     : `Cargo Manifest · Hold ${MAIN.cols}×${MAIN.rows}×${MAIN.layers} · ${CAPACITY} SCU`;
   const headerInner = (
     <>
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 8,
-          marginBottom: 10,
-        }}
-      >
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
         <span
           style={{
             fontFamily: "'Saira Condensed', sans-serif",
@@ -1163,11 +1093,7 @@ export default function TaurusManifest() {
         >
           Ship
         </span>
-        <select
-          value={shipId}
-          onChange={(e) => switchShip(e.target.value)}
-          style={shipSelectStyle}
-        >
+        <select value={shipId} onChange={(e) => switchShip(e.target.value)} style={shipSelectStyle}>
           {SHIP_IDS.map((id) => (
             <option key={id} value={id}>
               {SHIPS[id].name}
@@ -1224,21 +1150,22 @@ export default function TaurusManifest() {
             display: "flex",
           }}
         >
-          {activeMissions.map((m) => {
-            const a = allocFor(m.id);
-            if (!a) return null;
+          {destinations.map((d) => {
+            if (!d.placed) return null;
             return (
               <div
-                key={m.id}
-                style={{
-                  width: `${(a / CAPACITY) * 100}%`,
-                  background: m.color,
-                  transition: "width 0.2s",
-                }}
+                key={d.key}
+                style={{ width: `${(d.placed / CAPACITY) * 100}%`, background: d.color, transition: "width 0.2s" }}
               />
             );
           })}
         </div>
+        {totalCargo > 0 && (
+          <div style={{ fontSize: 11, color: C.steel, marginTop: 4 }}>
+            {destinations.length} stop{destinations.length === 1 ? "" : "s"} · {totalCargo} SCU
+            booked{totalCargo > CAPACITY ? " — exceeds one load" : ""}
+          </div>
+        )}
       </div>
     </>
   );
@@ -1287,14 +1214,7 @@ export default function TaurusManifest() {
   // ---- box size + rotation controls ----
   const renderBoxControls = () => (
     <div>
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(7, 1fr)",
-          gap: 4,
-          marginBottom: 6,
-        }}
-      >
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4, marginBottom: 6 }}>
         {BOX_SIZES.map((s) => {
           const active = boxSize === s;
           return (
@@ -1338,7 +1258,6 @@ export default function TaurusManifest() {
   );
 
   // ---- floor / shielded selectors ----
-  // deck layers (floor → top) followed by the shielded hold tab, if the ship has one
   const layerTabIds = [...Array(deckLayers).keys()];
   if (hasShield) layerTabIds.push(shieldTabIdx);
   const renderLayerTabs = (vertical) => (
@@ -1376,13 +1295,7 @@ export default function TaurusManifest() {
             }}
           >
             {label}
-            <div
-              style={{
-                fontFamily: "'IBM Plex Mono', monospace",
-                fontSize: 10,
-                fontWeight: 400,
-              }}
-            >
+            <div style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: 10, fontWeight: 400 }}>
               {used}/{cap}
             </div>
           </button>
@@ -1421,9 +1334,7 @@ export default function TaurusManifest() {
         </div>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr 1fr", gap: 4 }}>
           <button
-            onClick={() =>
-              setZoom((z) => Math.max(ZOOM_MIN, +(z - ZOOM_STEP).toFixed(2)))
-            }
+            onClick={() => setZoom((z) => Math.max(ZOOM_MIN, +(z - ZOOM_STEP).toFixed(2)))}
             disabled={zoom <= ZOOM_MIN}
             style={zb(zoom <= ZOOM_MIN)}
           >
@@ -1442,9 +1353,7 @@ export default function TaurusManifest() {
             {Math.round(zoom * 100)}%
           </div>
           <button
-            onClick={() =>
-              setZoom((z) => Math.min(ZOOM_MAX, +(z + ZOOM_STEP).toFixed(2)))
-            }
+            onClick={() => setZoom((z) => Math.min(ZOOM_MAX, +(z + ZOOM_STEP).toFixed(2)))}
             disabled={zoom >= ZOOM_MAX}
             style={zb(zoom >= ZOOM_MAX)}
           >
@@ -1454,52 +1363,6 @@ export default function TaurusManifest() {
       </div>
     );
   };
-
-  // ---- grid badge toggle: stop number vs commodity code ----
-  const renderLabelToggle = () => (
-    <div>
-      <div
-        style={{
-          fontSize: 11,
-          color: C.steel,
-          letterSpacing: "0.08em",
-          textTransform: "uppercase",
-          marginBottom: 4,
-          textAlign: "center",
-        }}
-      >
-        Cell label
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
-        {[
-          ["stop", "STOP #"],
-          ["commodity", "ITEM"],
-        ].map(([val, lbl]) => {
-          const active = labelMode === val;
-          return (
-            <button
-              key={val}
-              onClick={() => setLabelMode(val)}
-              style={{
-                background: active ? C.amber : C.panel,
-                color: active ? "#0C1117" : C.steel,
-                border: `1px solid ${active ? C.amber : C.panelEdge}`,
-                fontFamily: "'Saira Condensed', sans-serif",
-                fontWeight: 700,
-                fontSize: 11,
-                letterSpacing: "0.08em",
-                padding: "7px 0",
-                borderRadius: 2,
-                cursor: "pointer",
-              }}
-            >
-              {lbl}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
 
   // ---- the deck grid itself (FWD/AFT framing or shielded hold) ----
   const gridWidth = isDesktop ? GRID_BASE_WIDTH * zoom : undefined;
@@ -1559,7 +1422,7 @@ export default function TaurusManifest() {
           marginBottom: 6,
         }}
       >
-        Shielded hold — scan-resistant · 6 SCU
+        Shielded hold — scan-resistant · {SHIELD_TOTAL} SCU
       </div>
       <div style={{ maxWidth: 140 * (isDesktop ? zoom : 1), margin: "0 auto" }}>
         {renderGrid(SHIELD.cols, SHIELD.rows, SHIELD_BASE, null)}
@@ -1568,12 +1431,6 @@ export default function TaurusManifest() {
   );
 
   // ---- status / hint line under the grid ----
-  const activeStop = selected ? destOrdinal(selected, destId) : null;
-  const activeLoc =
-    selected && destId
-      ? selected.destinations.find((d) => d.id === destId)?.location || null
-      : null;
-  const activeCommodity = selected ? commodityFor(selected, pickupId) : null;
   const statusLine = (
     <div
       style={{
@@ -1592,45 +1449,32 @@ export default function TaurusManifest() {
           <span style={{ color: C.red, fontWeight: 600 }}>Erasing</span> — tap or drag over any
           cargo. Hitting a stamped box removes the whole box, all layers.
         </>
-      ) : selected ? (
+      ) : selDest ? (
         <>
           {mode === "box" ? (
             <>
-              Stamping {boxSize} SCU boxes for{" "}
-              <span style={{ color: selected.color, fontWeight: 600 }}>{selected.name}</span> — tap
-              empty cells to place. Tall boxes auto-fill the layers above.
+              Stamping {boxSize} SCU boxes for stop{" "}
+              <span style={{ color: selDest.color, fontWeight: 600 }}>
+                {selDest.ord} · {selDest.name}
+              </span>{" "}
+              — tap empty cells to place. Tall boxes auto-fill the layers above.
             </>
           ) : (
             <>
-              Painting{" "}
-              <span style={{ color: selected.color, fontWeight: 600 }}>{selected.name}</span> — drag
-              to assign, drag over its own cells to erase.
+              Painting stop{" "}
+              <span style={{ color: selDest.color, fontWeight: 600 }}>
+                {selDest.ord} · {selDest.name}
+              </span>{" "}
+              — drag to assign, drag over its own cells to erase.
             </>
           )}
-          {(activeStop != null || activeCommodity) && (
-            <div style={{ marginTop: 4, fontSize: 11 }}>
-              Tagging
-              {activeCommodity ? (
-                <>
-                  {" "}
-                  <strong style={{ color: selected.color }}>{activeCommodity}</strong>
-                </>
-              ) : (
-                " cargo"
-              )}
-              {activeStop != null && (
-                <>
-                  {" → "}
-                  <strong style={{ color: selected.color }}>stop {activeStop}</strong>
-                  {activeLoc ? ` · ${activeLoc}` : ""}
-                </>
-              )}
-              .
-            </div>
-          )}
+          <div style={{ marginTop: 4, fontSize: 11 }}>
+            <strong style={{ color: selDest.color }}>{selDest.placed}</strong> / {selDest.totalScu}{" "}
+            SCU placed for this stop.
+          </div>
         </>
       ) : (
-        <>Select a contract to place its cargo. 1 cell = 1 SCU · {CAPACITY} total.</>
+        <>Select a stop to load its cargo. 1 cell = 1 SCU · {CAPACITY} total.</>
       )}
       {!isShielded && !placeMsg && (
         <div style={{ marginTop: 4, fontSize: 11 }}>
@@ -1641,7 +1485,202 @@ export default function TaurusManifest() {
     </div>
   );
 
-  // ---- contracts panel (logging + list) ----
+  // ---- route / drop-offs panel (the source-of-truth quantity view) ----
+  const routePanel = (
+    <section style={{ width: "100%" }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "baseline",
+          marginBottom: 10,
+        }}
+      >
+        <h2 style={panelHeading}>Route · Drop-offs</h2>
+        {destinations.length > 1 && (
+          <span style={{ fontSize: 11, color: C.steel }}>Reorder = unload sequence</span>
+        )}
+      </div>
+
+      {destinations.length === 0 ? (
+        <div
+          style={{
+            border: `1px dashed ${C.panelEdge}`,
+            color: C.steel,
+            fontSize: 13,
+            padding: "20px 14px",
+            textAlign: "center",
+          }}
+        >
+          No drop-offs yet. Add a contract below — each delivery's destination becomes a stop here.
+        </div>
+      ) : (
+        <div style={{ display: "grid", gap: 8 }}>
+          {destinations.map((d) => {
+            const isSel = selectedDest === d.key;
+            const over = d.placed > d.totalScu;
+            const full = d.totalScu > 0 && d.placed === d.totalScu;
+            const coms = Object.entries(d.commodities).sort((a, b) => b[1] - a[1]);
+            return (
+              <div
+                key={d.key}
+                onClick={() => selectStop(d.key)}
+                style={{
+                  background: C.panel,
+                  borderTop: `1px solid ${isSel ? d.color : C.panelEdge}`,
+                  borderRight: `1px solid ${isSel ? d.color : C.panelEdge}`,
+                  borderBottom: `1px solid ${isSel ? d.color : C.panelEdge}`,
+                  borderLeft: `4px solid ${d.color}`,
+                  padding: "10px 12px",
+                  cursor: "pointer",
+                  boxShadow: isSel ? `0 0 0 1px ${d.color}` : "none",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "baseline",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ display: "flex", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+                    <span style={{ ...stopChipStyle(true, d.color), width: 20, height: 20 }}>
+                      {d.ord}
+                    </span>
+                    <span
+                      style={{
+                        fontFamily: "'Saira Condensed', sans-serif",
+                        fontWeight: 700,
+                        fontSize: 16,
+                        letterSpacing: "0.04em",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {d.name}
+                    </span>
+                  </span>
+                  <span
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: over ? C.red : full ? d.color : C.steel,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {d.placed}/{d.totalScu} SCU{over ? " OVER" : ""}
+                  </span>
+                </div>
+
+                {/* commodity breakdown — how many of each item to this stop */}
+                <div style={{ marginTop: 6, display: "grid", gap: 2 }}>
+                  {coms.map(([com, scu]) => (
+                    <div
+                      key={com}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                        padding: "1px 2px",
+                      }}
+                    >
+                      <span
+                        style={{
+                          ...stopChipStyle(false, d.color),
+                          borderRadius: 3,
+                          width: "auto",
+                          minWidth: 18,
+                          padding: "0 3px",
+                          fontSize: 9,
+                          color: d.color,
+                          borderColor: `${d.color}88`,
+                        }}
+                      >
+                        {commodityCode(com) || "?"}
+                      </span>
+                      <span
+                        style={{
+                          flex: 1,
+                          color: C.bright,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {com}
+                      </span>
+                      <span style={{ color: C.steel, whiteSpace: "nowrap" }}>{scu} SCU</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      moveStop(d.key, -1);
+                    }}
+                    disabled={d.ord === 1}
+                    style={iconBtn(d.ord === 1)}
+                    title="Earlier stop"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      moveStop(d.key, 1);
+                    }}
+                    disabled={d.ord === destinations.length}
+                    style={iconBtn(d.ord === destinations.length)}
+                    title="Later stop"
+                  >
+                    ↓
+                  </button>
+                  {d.placed > 0 && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        clearStopCargo(d.key);
+                      }}
+                      style={smallBtn(C.steel)}
+                    >
+                      Clear deck
+                    </button>
+                  )}
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (armed === `dlv-${d.key}`) {
+                        setArmed(null);
+                        deliverStop(d.key);
+                      } else {
+                        arm(`dlv-${d.key}`);
+                      }
+                    }}
+                    style={{
+                      ...smallBtn(d.color),
+                      ...(armed === `dlv-${d.key}` ? { background: d.color, color: "#0C1117" } : {}),
+                    }}
+                  >
+                    {armed === `dlv-${d.key}` ? "Confirm?" : "Delivered"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+
+  // ---- contracts input panel ----
+  const activeContracts = contracts.filter((c) => c.deliveries.some((d) => !d.delivered));
+  const doneContracts = contracts.filter((c) => c.deliveries.every((d) => d.delivered));
+
   const contractsPanel = (
     <section style={{ width: "100%" }}>
       <div
@@ -1653,20 +1692,16 @@ export default function TaurusManifest() {
         }}
       >
         <h2
-          style={{
-            fontFamily: "'Saira Condensed', sans-serif",
-            fontSize: 16,
-            fontWeight: 700,
-            letterSpacing: "0.16em",
-            textTransform: "uppercase",
-            margin: 0,
-            color: C.steel,
-          }}
+          style={{ ...panelHeading, cursor: "pointer" }}
+          onClick={() => setShowContracts((s) => !s)}
         >
-          Contracts
+          Contracts {showContracts ? "▾" : "▸"}
         </h2>
         <button
-          onClick={() => setShowForm((s) => !s)}
+          onClick={() => {
+            setShowContracts(true);
+            setShowForm((s) => !s);
+          }}
           style={{
             background: showForm ? C.panel : C.amber,
             color: showForm ? C.steel : "#0C1117",
@@ -1685,11 +1720,13 @@ export default function TaurusManifest() {
         </button>
       </div>
 
-      {showForm && (
+      {showContracts && showForm && (
         <div
           style={{
             background: C.panel,
-            border: `1px solid ${C.panelEdge}`,
+            borderTop: `1px solid ${C.panelEdge}`,
+            borderRight: `1px solid ${C.panelEdge}`,
+            borderBottom: `1px solid ${C.panelEdge}`,
             borderLeft: `3px solid ${C.amber}`,
             padding: 12,
             marginBottom: 12,
@@ -1699,58 +1736,28 @@ export default function TaurusManifest() {
         >
           <input
             value={form.name}
-            placeholder="Contract name (e.g. Covalex #2)"
+            placeholder="Contract name (optional, e.g. Covalex #2)"
             onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
             style={inputStyle}
           />
-
-          {/* pickups — each can be a different commodity */}
           <div style={formGroupLabel}>
-            Pickups <span style={{ color: C.steel }}>· {formScu} SCU total</span>
+            Deliveries <span style={{ color: C.steel }}>· {formScu} SCU total</span>
           </div>
-          {form.pickups.map((p, i) => (
-            <PickupRow
+          {form.deliveries.map((d, i) => (
+            <DeliveryRow
               key={i}
-              p={p}
+              d={d}
               i={i}
-              onChange={(patch) => setPickup(i, patch)}
-              onRemove={() => removePickup(i)}
-              removeDisabled={form.pickups.length === 1}
+              onChange={(patch) => setFormDelivery(i, patch)}
+              onRemove={() => removeFormDelivery(i)}
+              removeDisabled={form.deliveries.length === 1}
             />
           ))}
-          <button onClick={addPickup} style={addRowBtn}>
-            + Add pickup
+          <button onClick={addFormDelivery} style={addRowBtn}>
+            + Add delivery
           </button>
-
-          {/* destinations (numbered stops) */}
-          <div style={formGroupLabel}>Destinations</div>
-          {form.destinations.map((d, i) => (
-            <div key={i} style={{ display: "flex", gap: 6, alignItems: "center" }}>
-              <span style={stopNumStyle}>{i + 1}</span>
-              <div style={{ flex: "1 1 auto" }}>
-                <AutocompleteInput
-                  value={d.location}
-                  placeholder={`Stop ${i + 1} (e.g. Everus Harbor)`}
-                  options={LOCATIONS}
-                  onChange={(v) => setDest(i, { location: v })}
-                />
-              </div>
-              <button
-                onClick={() => removeDest(i)}
-                disabled={form.destinations.length === 1}
-                style={rowDelBtn(form.destinations.length === 1)}
-                title="Remove destination"
-              >
-                ×
-              </button>
-            </div>
-          ))}
-          <button onClick={addDest} style={addRowBtn}>
-            + Add destination
-          </button>
-
           <button
-            onClick={addMission}
+            onClick={addContract}
             disabled={!formValid}
             style={{
               background: C.amber,
@@ -1773,364 +1780,233 @@ export default function TaurusManifest() {
         </div>
       )}
 
-      {activeMissions.length === 0 && !showForm && (
-        <div
-          style={{
-            border: `1px dashed ${C.panelEdge}`,
-            color: C.steel,
-            fontSize: 13,
-            padding: "20px 14px",
-            textAlign: "center",
-          }}
-        >
-          No contracts logged. Add one, then place its cargo on the deck.
-        </div>
-      )}
-
-      <div style={{ display: "grid", gap: 8 }}>
-        {activeMissions.map((m) => {
-          const alloc = allocFor(m.id);
-          const target = missionScu(m);
-          const isSel = selectedId === m.id;
-          const isEditing = editingId === m.id;
-          const over = alloc > target;
-          const full = target > 0 && alloc === target;
-          // SCU placed per destination (stop) and per pickup (commodity)
-          const destAlloc = {};
-          const pickupAlloc = {};
-          for (const o of Object.values(occ))
-            if (o.missionId === m.id) {
-              if (o.destId) destAlloc[o.destId] = (destAlloc[o.destId] || 0) + 1;
-              if (o.pickupId) pickupAlloc[o.pickupId] = (pickupAlloc[o.pickupId] || 0) + 1;
-            }
-          const tagged = Object.values(destAlloc).reduce((a, b) => a + b, 0);
-          const untagged = alloc - tagged;
-          return (
+      {showContracts && (
+        <>
+          {activeContracts.length === 0 && !showForm && (
             <div
-              key={m.id}
-              onClick={() => selectMission(m.id)}
               style={{
-                background: C.panel,
-                border: `1px solid ${isSel ? m.color : C.panelEdge}`,
-                borderLeft: `4px solid ${m.color}`,
-                padding: "10px 12px",
-                cursor: "pointer",
-                boxShadow: isSel ? `0 0 0 1px ${m.color}` : "none",
+                border: `1px dashed ${C.panelEdge}`,
+                color: C.steel,
+                fontSize: 13,
+                padding: "16px 14px",
+                textAlign: "center",
               }}
             >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "baseline",
-                  gap: 8,
-                }}
-              >
-                <span
+              No contracts logged. Add one — its deliveries feed the stops above.
+            </div>
+          )}
+
+          <div style={{ display: "grid", gap: 8 }}>
+            {activeContracts.map((c) => {
+              const isEditing = editingId === c.id;
+              const total = c.deliveries.reduce((s, d) => s + (parseInt(d.scu, 10) || 0), 0);
+              const doneCount = c.deliveries.filter((d) => d.delivered).length;
+              return (
+                <div
+                  key={c.id}
                   style={{
-                    fontFamily: "'Saira Condensed', sans-serif",
-                    fontWeight: 700,
-                    fontSize: 16,
-                    letterSpacing: "0.04em",
+                    background: C.panel,
+                    border: `1px solid ${C.panelEdge}`,
+                    padding: "10px 12px",
                   }}
                 >
-                  {m.name}
-                </span>
-                <span
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 600,
-                    color: over ? C.red : full ? m.color : C.steel,
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {alloc}/{target} SCU{over ? " OVER" : ""}
-                </span>
-              </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "baseline",
+                      gap: 8,
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily: "'Saira Condensed', sans-serif",
+                        fontWeight: 700,
+                        fontSize: 15,
+                        letterSpacing: "0.04em",
+                      }}
+                    >
+                      {c.name}
+                    </span>
+                    <span style={{ fontSize: 12, color: C.steel, whiteSpace: "nowrap" }}>
+                      {total} SCU{doneCount ? ` · ${doneCount}/${c.deliveries.length} done` : ""}
+                    </span>
+                  </div>
 
-              {!isEditing && m.pickups && m.pickups.length > 0 && (
-                <div style={{ marginTop: 4, display: "grid", gap: 2 }}>
-                  {m.pickups.map((p, i) => {
-                    const active = isSel && pickupId === p.id;
-                    const placed = pickupAlloc[p.id] || 0;
-                    return (
-                      <div
-                        key={p.id || i}
-                        onClick={
-                          isSel
-                            ? (e) => {
-                                e.stopPropagation();
-                                setPickupId(p.id);
-                              }
-                            : undefined
-                        }
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: 12,
-                          padding: "2px 4px",
-                          borderRadius: 2,
-                          cursor: isSel ? "pointer" : "inherit",
-                          background: active ? `${m.color}22` : "transparent",
-                        }}
-                      >
-                        <span
-                          style={{
-                            ...stopChipStyle(active, m.color),
-                            borderRadius: 3,
-                            width: "auto",
-                            minWidth: 18,
-                            padding: "0 3px",
-                            fontSize: 9,
-                          }}
-                        >
-                          {commodityCode(p.commodity) || "↑"}
-                        </span>
-                        <span
-                          style={{
-                            flex: 1,
-                            color: C.bright,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {p.commodity || "—"}
-                          <span style={{ color: C.steel }}>
-                            {p.location ? ` @ ${p.location}` : ""}
-                          </span>
-                        </span>
-                        <span style={{ color: C.steel, whiteSpace: "nowrap" }}>
-                          {placed}/{p.scu || 0}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {!isEditing && m.destinations && m.destinations.length > 0 && (
-                <div style={{ marginTop: 6, display: "grid", gap: 2 }}>
-                  {m.destinations.map((d, i) => {
-                    const active = isSel && destId === d.id;
-                    const done = !!d.delivered;
-                    return (
-                      <div
-                        key={d.id}
-                        onClick={
-                          isSel && !done
-                            ? (e) => {
-                                e.stopPropagation();
-                                setDestId(d.id);
-                              }
-                            : undefined
-                        }
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: 12,
-                          padding: "2px 4px",
-                          borderRadius: 2,
-                          cursor: isSel && !done ? "pointer" : "inherit",
-                          background: active ? `${m.color}22` : "transparent",
-                          opacity: done ? 0.5 : 1,
-                        }}
-                      >
-                        <span style={stopChipStyle(active, m.color)}>{i + 1}</span>
-                        <span
-                          style={{
-                            flex: 1,
-                            color: C.bright,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            textDecoration: done ? "line-through" : "none",
-                          }}
-                        >
-                          {d.location || "—"}
-                        </span>
-                        <span style={{ color: C.steel, whiteSpace: "nowrap" }}>
-                          {done ? "delivered" : `${destAlloc[d.id] || 0} SCU`}
-                        </span>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleDestDelivered(m.id, d.id);
-                          }}
-                          title={done ? "Mark stop not delivered" : "Check off this stop"}
-                          style={checkBtn(done, m.color)}
-                        >
-                          {done ? "✓" : ""}
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {untagged > 0 && (
-                    <div style={{ fontSize: 11, color: C.steel, opacity: 0.7, paddingLeft: 4 }}>
-                      Unassigned: {untagged} SCU
+                  {!isEditing && (
+                    <div style={{ marginTop: 6, display: "grid", gap: 2 }}>
+                      {c.deliveries.map((d, i) => {
+                        const dst = destByKey[destKey(d.dest)];
+                        return (
+                          <div
+                            key={d.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              fontSize: 12,
+                              padding: "2px 2px",
+                              opacity: d.delivered ? 0.5 : 1,
+                            }}
+                          >
+                            <button
+                              onClick={() => toggleDeliveryDone(c.id, i)}
+                              title={d.delivered ? "Mark not delivered" : "Mark delivered"}
+                              style={checkBtn(d.delivered, dst ? dst.color : C.steel)}
+                            >
+                              {d.delivered ? "✓" : ""}
+                            </button>
+                            <span
+                              style={{
+                                flex: 1,
+                                color: C.bright,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                textDecoration: d.delivered ? "line-through" : "none",
+                              }}
+                            >
+                              {d.commodity || "—"}
+                              <span style={{ color: C.steel }}>{d.pickup ? ` @ ${d.pickup}` : ""}</span>
+                            </span>
+                            <span style={{ color: C.steel, whiteSpace: "nowrap" }}>{d.scu}</span>
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                color: dst ? dst.color : C.steel,
+                                whiteSpace: "nowrap",
+                                maxWidth: 130,
+                              }}
+                              title={d.dest}
+                            >
+                              →{" "}
+                              <span
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {d.dest || "—"}
+                              </span>
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
-                </div>
-              )}
 
-              {!isEditing && isSel && (
-                <div style={{ fontSize: 11, color: C.steel, opacity: 0.7, marginTop: 6 }}>
-                  Tap a pickup or stop above to tag new cargo with that commodity / destination.
-                </div>
-              )}
-
-              {isEditing && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    marginTop: 10,
-                    display: "grid",
-                    gap: 8,
-                    borderTop: `1px solid ${C.panelEdge}`,
-                    paddingTop: 10,
-                  }}
-                >
-                  <input
-                    value={m.name}
-                    placeholder="Contract name"
-                    onChange={(e) => updateMission(m.id, { name: e.target.value })}
-                    style={inputStyle}
-                  />
-
-                  <div style={formGroupLabel}>
-                    Pickups <span style={{ color: C.steel }}>· {target} SCU total</span>
-                  </div>
-                  {m.pickups.map((p, i) => (
-                    <PickupRow
-                      key={p.id || i}
-                      p={p}
-                      i={i}
-                      onChange={(patch) => setMissionPickup(m.id, i, patch)}
-                      onRemove={() => removeMissionPickup(m.id, i)}
-                      removeDisabled={m.pickups.length === 1}
-                    />
-                  ))}
-                  <button onClick={() => addMissionPickup(m.id)} style={addRowBtn}>
-                    + Add pickup
-                  </button>
-
-                  <div style={formGroupLabel}>Destinations</div>
-                  {m.destinations.map((d, i) => (
-                    <div key={d.id || i} style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      <span style={stopNumStyle}>{i + 1}</span>
-                      <div style={{ flex: "1 1 auto" }}>
-                        <AutocompleteInput
-                          value={d.location}
-                          placeholder={`Stop ${i + 1}`}
-                          options={LOCATIONS}
-                          onChange={(v) => setMissionDest(m.id, i, { location: v })}
-                        />
+                  {isEditing && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        display: "grid",
+                        gap: 8,
+                        borderTop: `1px solid ${C.panelEdge}`,
+                        paddingTop: 10,
+                      }}
+                    >
+                      <input
+                        value={c.name}
+                        placeholder="Contract name"
+                        onChange={(e) => updateContract(c.id, { name: e.target.value })}
+                        style={inputStyle}
+                      />
+                      <div style={formGroupLabel}>
+                        Deliveries <span style={{ color: C.steel }}>· {total} SCU total</span>
                       </div>
-                      <button
-                        onClick={() => removeMissionDest(m.id, i)}
-                        disabled={m.destinations.length === 1}
-                        style={rowDelBtn(m.destinations.length === 1)}
-                        title="Remove destination"
-                      >
-                        ×
+                      {c.deliveries.map((d, i) => (
+                        <DeliveryRow
+                          key={d.id}
+                          d={d}
+                          i={i}
+                          onChange={(patch) => setContractDelivery(c.id, i, patch)}
+                          onRemove={() => removeContractDelivery(c.id, i)}
+                          removeDisabled={c.deliveries.length === 1}
+                        />
+                      ))}
+                      <button onClick={() => addContractDelivery(c.id)} style={addRowBtn}>
+                        + Add delivery
                       </button>
                     </div>
-                  ))}
-                  <button onClick={() => addMissionDest(m.id)} style={addRowBtn}>
-                    + Add destination
-                  </button>
-                </div>
-              )}
+                  )}
 
-              {isSel && (
-                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setEditingId(isEditing ? null : m.id);
-                    }}
-                    style={{
-                      ...smallBtn(C.steel),
-                      ...(isEditing ? { background: C.steel, color: "#0C1117" } : {}),
-                    }}
-                  >
-                    {isEditing ? "Done" : "Edit"}
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      markDelivered(m.id);
-                    }}
-                    style={smallBtn(m.color)}
-                  >
-                    Delivered
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (armed === `rm-${m.id}`) {
-                        setArmed(null);
-                        removeMission(m.id);
-                      } else {
-                        arm(`rm-${m.id}`);
-                      }
-                    }}
-                    style={{
-                      ...smallBtn(C.red),
-                      background: armed === `rm-${m.id}` ? C.red : "transparent",
-                      color: armed === `rm-${m.id}` ? "#0C1117" : C.red,
-                    }}
-                  >
-                    {armed === `rm-${m.id}` ? "Confirm?" : "Remove"}
-                  </button>
+                  <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                    <button
+                      onClick={() => setEditingId(isEditing ? null : c.id)}
+                      style={{
+                        ...smallBtn(C.steel),
+                        ...(isEditing ? { background: C.steel, color: "#0C1117" } : {}),
+                      }}
+                    >
+                      {isEditing ? "Done" : "Edit"}
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (armed === `rm-${c.id}`) {
+                          setArmed(null);
+                          removeContract(c.id);
+                        } else {
+                          arm(`rm-${c.id}`);
+                        }
+                      }}
+                      style={{
+                        ...smallBtn(C.red),
+                        background: armed === `rm-${c.id}` ? C.red : "transparent",
+                        color: armed === `rm-${c.id}` ? "#0C1117" : C.red,
+                      }}
+                    >
+                      {armed === `rm-${c.id}` ? "Confirm?" : "Remove"}
+                    </button>
+                  </div>
                 </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {deliveredMissions.length > 0 && (
-        <div style={{ marginTop: 16 }}>
-          <div
-            style={{
-              fontSize: 11,
-              color: C.steel,
-              letterSpacing: "0.16em",
-              textTransform: "uppercase",
-              marginBottom: 6,
-            }}
-          >
-            Delivered
+              );
+            })}
           </div>
-          {deliveredMissions.map((m) => (
-            <div
-              key={m.id}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "6px 10px",
-                border: `1px solid ${C.panelEdge}`,
-                marginBottom: 6,
-                opacity: 0.55,
-                fontSize: 13,
-              }}
-            >
-              <span style={{ textDecoration: "line-through" }}>
-                {m.name} · {missionScu(m)} SCU
-              </span>
-              <button onClick={() => removeMission(m.id)} style={smallBtn(C.steel)}>
-                Clear
-              </button>
+
+          {doneContracts.length > 0 && (
+            <div style={{ marginTop: 16 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: C.steel,
+                  letterSpacing: "0.16em",
+                  textTransform: "uppercase",
+                  marginBottom: 6,
+                }}
+              >
+                Delivered
+              </div>
+              {doneContracts.map((c) => (
+                <div
+                  key={c.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: "6px 10px",
+                    border: `1px solid ${C.panelEdge}`,
+                    marginBottom: 6,
+                    opacity: 0.55,
+                    fontSize: 13,
+                  }}
+                >
+                  <span style={{ textDecoration: "line-through" }}>
+                    {c.name} · {c.deliveries.reduce((s, d) => s + d.scu, 0)} SCU
+                  </span>
+                  <button onClick={() => removeContract(c.id)} style={smallBtn(C.steel)}>
+                    Clear
+                  </button>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
 
-      {missions.length > 0 && (
+      {contracts.length > 0 && (
         <button
           onClick={resetAll}
           style={{
@@ -2146,6 +2022,14 @@ export default function TaurusManifest() {
         </button>
       )}
     </section>
+  );
+
+  const leftColumn = (
+    <>
+      {routePanel}
+      <div style={{ height: 20 }} />
+      {contractsPanel}
+    </>
   );
 
   // ---- desktop: two-column layout ----
@@ -2178,29 +2062,16 @@ export default function TaurusManifest() {
             alignItems: "flex-start",
           }}
         >
-          {/* left column: header + load bar + contracts */}
+          {/* left column: header + load bar + route + contracts */}
           <div style={{ flex: "1 1 380px", minWidth: 320, maxWidth: 520 }}>
-            <div
-              style={{
-                paddingBottom: 16,
-                marginBottom: 16,
-                borderBottom: `1px solid ${C.panelEdge}`,
-              }}
-            >
+            <div style={{ paddingBottom: 16, marginBottom: 16, borderBottom: `1px solid ${C.panelEdge}` }}>
               {headerInner}
             </div>
-            {contractsPanel}
+            {leftColumn}
           </div>
 
           {/* right column: grid + vertical controls */}
-          <div
-            style={{
-              flex: "0 1 auto",
-              display: "flex",
-              gap: 16,
-              alignItems: "flex-start",
-            }}
-          >
+          <div style={{ flex: "0 1 auto", display: "flex", gap: 16, alignItems: "flex-start" }}>
             <div style={{ width: gridWidth }}>
               {deckBody}
               {statusLine}
@@ -2219,7 +2090,6 @@ export default function TaurusManifest() {
               {renderModeButtons(true)}
               {mode === "box" && renderBoxControls()}
               {renderLayerTabs(true)}
-              {renderLabelToggle()}
               {renderZoomControl()}
             </div>
           </div>
@@ -2247,7 +2117,6 @@ export default function TaurusManifest() {
         button:focus-visible { outline: 2px solid ${C.amber}; outline-offset: 2px; }
       `}</style>
 
-      {/* Header */}
       <header
         style={{
           padding: "16px 16px 12px",
@@ -2269,15 +2138,14 @@ export default function TaurusManifest() {
           alignItems: "flex-start",
         }}
       >
-        {/* ---- Contracts panel ---- */}
-        <div style={{ flex: "1 1 300px", minWidth: 280 }}>{contractsPanel}</div>
+        {/* route + contracts */}
+        <div style={{ flex: "1 1 300px", minWidth: 280 }}>{leftColumn}</div>
 
-        {/* ---- Deck grid ---- */}
+        {/* deck grid */}
         <section style={{ flex: "0 1 300px", margin: "0 auto", width: "100%", maxWidth: 320 }}>
           {renderModeButtons(false)}
           {mode === "box" && <div style={{ marginBottom: 10 }}>{renderBoxControls()}</div>}
           <div style={{ marginBottom: 10 }}>{renderLayerTabs(false)}</div>
-          <div style={{ marginBottom: 10 }}>{renderLabelToggle()}</div>
           {deckBody}
           {statusLine}
         </section>
@@ -2288,7 +2156,7 @@ export default function TaurusManifest() {
 
 function AutocompleteInput({ value, onChange, placeholder, options }) {
   const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(-1); // keyboard-focused option index
+  const [highlight, setHighlight] = useState(-1);
   const listRef = useRef(null);
   const q = (value || "").toLowerCase().trim();
   let filtered;
@@ -2308,12 +2176,10 @@ function AutocompleteInput({ value, onChange, placeholder, options }) {
       .sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]))
       .map(([o]) => o);
   }
-  // exact match already chosen — nothing to suggest
   if (filtered.length === 1 && filtered[0].toLowerCase() === q) filtered = [];
   filtered = filtered.slice(0, 8);
   const maxIdx = filtered.length - 1;
 
-  // keep the highlighted option scrolled into view
   useEffect(() => {
     if (highlight < 0 || !listRef.current) return;
     const el = listRef.current.children[highlight];
@@ -2417,7 +2283,6 @@ const inputStyle = {
   width: "100%",
 };
 
-// ship picker dropdown in the header
 const shipSelectStyle = {
   background: "#0C1117",
   border: `1px solid ${C.amber}`,
@@ -2432,6 +2297,16 @@ const shipSelectStyle = {
   cursor: "pointer",
   flex: "1 1 auto",
   maxWidth: 320,
+};
+
+const panelHeading = {
+  fontFamily: "'Saira Condensed', sans-serif",
+  fontSize: 16,
+  fontWeight: 700,
+  letterSpacing: "0.16em",
+  textTransform: "uppercase",
+  margin: 0,
+  color: C.steel,
 };
 
 function smallBtn(color) {
@@ -2450,7 +2325,22 @@ function smallBtn(color) {
   };
 }
 
-// ---- contract-form styles ----
+function iconBtn(disabled) {
+  return {
+    background: "transparent",
+    border: `1px solid ${disabled ? C.panelEdge : C.steel}`,
+    color: disabled ? C.panelEdge : C.steel,
+    fontFamily: "'IBM Plex Mono', monospace",
+    fontWeight: 700,
+    fontSize: 13,
+    lineHeight: 1,
+    width: 30,
+    padding: "5px 0",
+    borderRadius: 2,
+    cursor: disabled ? "default" : "pointer",
+  };
+}
+
 const formGroupLabel = {
   fontFamily: "'Saira Condensed', sans-serif",
   fontWeight: 700,
@@ -2489,7 +2379,6 @@ function rowDelBtn(disabled) {
   };
 }
 
-// numbered stop marker in the contract form
 const stopNumStyle = {
   flex: "0 0 auto",
   width: 22,
@@ -2504,7 +2393,6 @@ const stopNumStyle = {
   fontWeight: 700,
 };
 
-// check-off box for a single stop delivery
 function checkBtn(checked, color) {
   return {
     flex: "0 0 auto",
@@ -2525,7 +2413,6 @@ function checkBtn(checked, color) {
   };
 }
 
-// numbered stop chip in a contract card (highlights when it's the active stop)
 function stopChipStyle(active, color) {
   return {
     flex: "0 0 auto",
